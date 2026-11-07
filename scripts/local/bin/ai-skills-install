@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Install (or refresh) the third-party agent skills listed in ai/skills.txt, globally
+# for Copilot CLI and Claude Code, with vercel-labs/skills (`npx skills`).
+set -euo pipefail
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "Usage: ai-skills-install [LIST]  (default: \${DOTFILES:-~/dotfiles}/ai/skills.txt)"
+  exit 0
+fi
+
+list=${1:-${DOTFILES:-$HOME/dotfiles}/ai/skills.txt}
+[[ -f $list ]] || { echo "ai-skills-install: list not found: $list" >&2; exit 1; }
+
+failed=0
+while read -r source skill _; do
+  [[ -z $source || $source == \#* ]] && continue
+  if [[ -z ${skill:-} ]]; then
+    echo "ai-skills-install: no skill name for $source" >&2
+    failed=1
+    continue
+  fi
+  echo "==> $skill ($source)"
+  # npx would otherwise consume the rest of the list from stdin.
+  if ! npx -y skills add "$source" --global --yes --skill "$skill" \
+    --agent github-copilot claude-code </dev/null; then
+    echo "ai-skills-install: failed to install $skill from $source" >&2
+    failed=1
+  fi
+done <"$list"
+exit "$failed"

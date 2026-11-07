@@ -231,6 +231,54 @@ function tmuxkill() {
 }
 # }}}
 
+# AI modes {{{
+# learn / ship start Copilot CLI with the agent from ~/.copilot/agents/<mode>.agent.md
+# (stow package `ai`). -c uses Claude Code instead, -g forces Copilot; other args go
+# to the CLI. AI_LEARN_CLI / AI_SHIP_CLI=claude change the default per mode.
+function _ai_mode() {
+  local mode=$1 cli=$2
+  shift 2
+  case $1 in
+    -c) cli=claude; shift ;;
+    -g) cli=copilot; shift ;;
+  esac
+  local agent_file=~/.copilot/agents/$mode.agent.md
+  if [[ ! -f $agent_file ]]; then
+    echo "$mode: $agent_file not found (run: cd ~/dotfiles && stow ai)" >&2
+    return 1
+  fi
+  # Pre-approve the commands the mode's skills run; everything else still prompts.
+  local -a tools=(ai-note) copilot_tools=() claude_tools=() dirs=()
+  # ship's tuicr-review skill runs `tuicr ...` and opens it with `tmux new-window ...`.
+  [[ $mode == ship ]] && tools+=(tuicr tmux)
+  local t hub
+  for t in $tools; do
+    copilot_tools+=("shell($t:*)")
+    claude_tools+=("Bash($t:*)")
+  done
+  # Let the agent read the vault's "07 Agents" knowledge hub without permission prompts.
+  hub=$(ai-note --where 2>/dev/null) && [[ -d $hub ]] && dirs=(--add-dir "$hub")
+  case $cli in
+    copilot)
+      # --allow-tool is variadic, so it goes last.
+      copilot --agent "$mode" "${dirs[@]}" "$@" --allow-tool "${copilot_tools[@]}"
+      ;;
+    claude)
+      # Append the agent body to Claude's default prompt (a --agent would replace it).
+      # Claude's --add-dir and --allowedTools are variadic: end one with another flag.
+      claude "${dirs[@]}" --append-system-prompt "$(awk 'n >= 2; /^---$/ { n++ }' "$agent_file")" \
+        "$@" --allowedTools "${(j:,:)claude_tools}"
+      ;;
+    *)
+      echo "$mode: unknown CLI '$cli' (use copilot or claude)" >&2
+      return 1
+      ;;
+  esac
+}
+function learn() { _ai_mode learn "${AI_LEARN_CLI:-copilot}" "$@"; }
+function ship() { _ai_mode ship "${AI_SHIP_CLI:-copilot}" "$@"; }
+# }}}
+
 
 # ==================== git Functions ====================
 # Modify the colors and symbols in these variables as desired.

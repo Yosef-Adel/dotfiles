@@ -1,0 +1,13 @@
+# Third-party agent skills, installed globally for Copilot CLI and Claude Code
+# with vercel-labs/skills (`npx skills`). Install or refresh them: ai-skills-install
+# Format: <source> <skill>
+vercel-labs/skills find-skills
+google-gemini/gemini-cli code-reviewer
+nexu-io/open-design design-review
+nexu-io/open-design frontend-design
+mui/material-ui material-ui-styling
+wshobson/agents monorepo-management
+wshobson/agents tailwind-design-system
+kadajett/agent-nestjs-skills nestjs-best-practices
+phuryn/pm-skills business-model
+claude-office-skills/skills saas-metrics
