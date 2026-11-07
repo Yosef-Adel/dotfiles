@@ -15,6 +15,25 @@ tmux-cht.sh
 # Search for tool → opens in vim → use `/` to search within doc
 ```
 
+### Official Docs (offline DevDocs)
+
+`docs` (`scripts/local/bin/docs`) fuzzy-searches the official docs of every installed doc set (MDN, React, Node, TypeScript, Python, Go, ...) offline, using [DevDocs](https://devdocs.io) data downloaded by [dedoc](https://github.com/toiletbril/dedoc).
+
+- **⌥+d** (WezTerm) or **prefix + D** (tmux) opens it in a new tmux window. **⌥+i** still opens these personal docs.
+- **★ rows** on top are the doc links shown in the pane you came from, including the Copilot CLI / Claude Code chat running there, resolved to the matching offline page (other links are fetched from the web).
+- The list shows just entry names, with their doc set dimmed. Type the doc set's name to narrow to it (`react usestate`). The preview's first line says where the entry lives and its type.
+- Keys: type to search · `enter` read the page in your nvim, read-only, at the right section · `ctrl-o` open in the browser · `ctrl-y` copy the link · `ctrl-/` toggle the preview · `esc` quit.
+- In the reader, code blocks are fenced and highlighted, and yank exactly (no wrapping or padding) · `gO` outline · `]]` / `[[` next / previous heading · `q` back to the list (closes the outline first).
+
+```bash
+cargo install dedoc   # once
+docs sync             # download the default doc sets (~300 MB)
+docs add vue          # more doc sets (all: docs ls -a)
+docs rm vue
+docs update           # refresh outdated doc sets
+docs useEffect        # search from the shell
+```
+
 ### Direct Access
 
 ```bash

@@ -191,6 +191,7 @@ local config = {
     cmd_to_tmux_prefix("t", "c"),
     cmd_to_tmux_prefix(",", ","),
     cmd_to_tmux_prefix("j", "T"),
+    cmd_to_tmux_prefix("d", "D"),
     cmd_to_tmux_prefix("k", "K"),
     cmd_to_tmux_prefix("l", "L"),
     cmd_to_tmux_prefix("n", "%"),

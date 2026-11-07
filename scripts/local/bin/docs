@@ -1,0 +1,700 @@
+#!/usr/bin/env bash
+# docs: official documentation, offline, in the terminal. Fuzzy-search every installed
+# DevDocs doc set (MDN, React, Node, Python, ...), preview pages, and read them in Neovim.
+#
+#   docs [QUERY]             search all installed doc sets
+#   docs --links-from PANE   also list (★) the doc links shown in a tmux pane and in the
+#                            Copilot CLI / Claude Code chat running there
+#   docs sync                install the default doc sets that are missing
+#   docs add NAME...         install doc sets: vue, python (newest), postgresql~16, ...
+#   docs rm NAME...          remove doc sets
+#   docs update              refresh the catalog and update outdated doc sets
+#   docs ls [-a]             list installed (-a: all available) doc sets
+#
+# Keys: enter read · ctrl-o open in browser · ctrl-y copy link · ctrl-/ toggle preview
+#       esc quit. Pages open read-only in your nvim (code blocks are fenced and copy
+#       exactly): gO outline · ]] [[ next/previous heading · q back to the list
+# ⌥+d (WezTerm) / prefix+D (tmux) opens it in a new tmux window with --links-from.
+# Needs dedoc (cargo install dedoc), fzf, jq, perl, nvim; curl for web links.
+set -uo pipefail
+
+DEDOC_HOME=${DEDOC_HOME:-$HOME/.dedoc}
+DOCSETS=$DEDOC_HOME/docsets
+ROWS=${XDG_CACHE_HOME:-$HOME/.cache}/docs/rows.v2.tsv
+WIDTH=${DOCS_WIDTH:-100} # max reading width
+MARK=$'\xe2\x81\xa0\xe2\x81\xa3\xe2\x81\xa0' # invisible (word joiner, invisible separator): where a #section starts
+# Zero-width space, soft hyphen, BOM (a sed alternation): some pages carry them (vitest's
+# headings end in zero-width spaces). Terminals disagree on their width, which garbles fzf's
+# screen, and they would ride along invisibly in copied code.
+INVISIBLE=$'\xe2\x80\x8b\\|\xc2\xad\\|\xef\xbb\xbf'
+DEFAULT_SETS=(
+  css html javascript dom http svg react typescript node tailwindcss jest vite vitest
+  playwright nextjs react_router rxjs express eslint npm sass git bash zsh docker
+  kubernetes nginx postgresql~18 redis jq go python~3.14 openjdk~21 lua~5.1
+)
+case $0 in /*) SELF=$0 ;; *) SELF=$PWD/$0 ;; esac
+printf -v SELF_Q '%q' "$SELF"
+
+usage() { sed -n '2,/^set /{/^set /d; s/^# \{0,1\}//; p;}' "$SELF"; }
+
+die() {
+  printf 'docs: %s\n' "$*" >&2
+  [[ -n ${PAUSE-} ]] && read -rsn1 -p 'Press any key to close.' </dev/tty
+  exit 1
+}
+
+need() {
+  local c
+  for c; do
+    command -v "$c" >/dev/null && continue
+    [[ $c == dedoc ]] && die 'dedoc is not installed: cargo install dedoc'
+    die "$c is not installed"
+  done
+}
+
+# dedoc allows one running instance per DEDOC_HOME, so every call gets a throwaway home
+# linking to the real doc sets; previews, readers and downloads then never collide.
+ddoc() {
+  local home rc=0
+  home=$(mktemp -d "${DOCS_RUN:-${TMPDIR:-/tmp}}/dedoc.XXXXXX") || return 1
+  ln -s "$DOCSETS" "$home/docsets"
+  ln -s "$DEDOC_HOME/docs.json" "$home/docs.json"
+  DEDOC_HOME=$home dedoc "$@" || rc=$?
+  rm -rf -- "$home"
+  return "$rc"
+}
+
+ensure_run() { # per-session scratch dir (the picker exports it to its previews and readers)
+  [[ -n ${DOCS_RUN-} && -d $DOCS_RUN ]] && return 0
+  DOCS_RUN=$(mktemp -d "${TMPDIR:-/tmp}/docs.XXXXXX") || die "can't create a temp dir"
+  export DOCS_RUN
+  trap 'rm -rf -- "$DOCS_RUN"' EXIT
+}
+
+# A doc set is complete once dedoc has unpacked db.json into pages and deleted it.
+installed() { [[ -f $DOCSETS/$1/index.json && ! -e $DOCSETS/$1/db.json ]]; }
+
+# ---------------------------------------------------------------------------- index --
+
+index_stale() {
+  [[ ! -s $ROWS ]] || [[ -n $(find "$DOCSETS" -maxdepth 2 -newer "$ROWS" -print -quit 2>/dev/null) ]]
+}
+
+# One row per index entry: "  name  label<TAB>slug<TAB>path<TAB>name<TAB>type", the label
+# dim (it stays on screen because fzf only searches what it shows; the type goes to the
+# preview). Default doc sets come first so they win fzf's ties.
+build_index() {
+  local s seen=' ' files=() dups
+  for s in "${DEFAULT_SETS[@]}" $(ls "$DOCSETS" 2>/dev/null); do
+    [[ $seen == *" $s "* ]] && continue
+    seen+="$s "
+    installed "$s" && files+=("$DOCSETS/$s/index.json")
+  done
+  ((${#files[@]})) || die 'no doc sets installed yet: run `docs sync`'
+  printf 'docs: indexing %d doc sets...\n' "${#files[@]}" >&2
+  # Label rows with the doc set's name, or name~version when two versions are installed.
+  dups=$(printf '%s\n' "${files[@]%/index.json}" | sed 's#.*/##; s/~.*//' | sort | uniq -d | tr '\n' ' ')
+  mkdir -p "${ROWS%/*}"
+  jq -r 'def clean: gsub("[\u200b\u00ad\ufeff]"; "") | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "");
+    (input_filename | split("/") | .[-2]) as $s
+    | .entries[] | [$s, .path, (.name // "" | clean), (.type // "" | clean)] | join("\t")' "${files[@]}" |
+    awk -F '\t' -v dups=" $dups" '{
+      base = $1; sub(/~.*/, "", base)
+      label = index(dups, " " base " ") ? $1 : base
+      printf "  %s  \033[90m%s\033[0m\t%s\t%s\t%s\t%s\n", $3, label, $1, $2, $3, $4
+    }' >"$ROWS.$$" && mv -f "$ROWS.$$" "$ROWS"
+}
+
+# ----------------------------------------------------------------------------- picker --
+
+browse() {
+  local pane=''
+  if [[ ${1-} == --links-from ]]; then
+    pane=${2-} PAUSE=1
+    shift $(($# < 2 ? $# : 2))
+  fi
+  need dedoc fzf jq perl nvim
+  ensure_run
+  export DEDOC_HOME
+  index_stale && build_index
+  # Just names in the list; the preview says where each lives. Until you type, the prompt
+  # line shows the key hints and no match count (they'd collide on narrower screens).
+  { [[ -n $pane ]] && pane_links "$pane"; cat "$ROWS"; } |
+    fzf --ansi --delimiter '\t' --with-nth 1 --no-multi --height 100% --layout reverse \
+      --prompt 'docs> ' --query "$*" --ghost '^o browser · ^y link · ^/ preview' \
+      --info inline-right --info-command '[ -z "$FZF_QUERY" ] || printf %s "$FZF_INFO"' \
+      --no-separator --gutter ' ' \
+      --preview "$SELF_Q _preview {2} {3} {4} {5}" \
+      --preview-window 'right,65%,border-left,<64(down,60%,border-top)' \
+      --bind "enter:execute($SELF_Q _read {2} {3})" \
+      --bind "ctrl-o:execute-silent($SELF_Q _open {2} {3} {4})" \
+      --bind "ctrl-y:execute-silent($SELF_Q _copy {2} {3} {4})" \
+      --bind 'ctrl-/:toggle-preview'
+  return 0
+}
+
+preview() { # SLUG PATH [URL] [ABOUT]: ABOUT is the entry's type, or a note on a ★ web link
+  local slug=${1-} path=${2-} url=${3-} about=${4-} cols=$((${FZF_PREVIEW_COLUMNS:-80} - 1)) out line
+  [[ -n $slug ]] || return 0
+  ensure_run
+  if [[ $url == http* ]]; then # a ★ link: where it came from
+    printf '\033[90m%s\033[0m\n' "$url" ${about:+"$about"}
+    echo
+  else # where the entry lives (tells same-named entries apart) and its type: the list shows neither
+    printf '\033[90m%s/%s%s\033[0m\n\n' "$slug" "${path%%#*}" "${about:+ · $about}"
+  fi
+  if [[ $slug == @web && ! -s $(web_cache "$path") ]]; then
+    printf '\033[90menter   fetch it and read it here\nctrl-o  open it in the browser\033[0m\n'
+    return 0
+  fi
+  out=$DOCS_RUN/preview.$$
+  line=$(render "$slug" "$path" "$cols" "$out")
+  tail -n "+$line" "$out"
+  rm -f -- "$out" "$out.html"
+}
+
+read_page() { # SLUG PATH: the whole page in nvim, at PATH's #section
+  local slug=${1-} path=${2-} cols out line=1 title
+  [[ -n $slug ]] || return 0
+  ensure_run
+  cols=$(($(tput cols 2>/dev/null || echo 80) - 8)) # room for nvim's number and sign columns
+  ((cols > WIDTH)) && cols=$WIDTH
+  out=$DOCS_RUN/page.md
+  title=docs://$slug/$path
+  [[ $slug == @web ]] && title=$path
+  if [[ $slug == @web ]] && ! fetch_web "$path"; then
+    printf "Couldn't fetch %s\n\nYou may be offline, or the site refused the request.\nPress q, then ctrl-o to open it in the browser.\n" "$path" >"$out"
+  else
+    line=$(render "$slug" "$path" "$cols" "$out" plain)
+  fi
+  # The user's own nvim (keys, clipboard, colours) on a read-only scratch copy of the page;
+  # -i NONE keeps these temp files out of its oldfiles. No conceal: what you see is what you
+  # yank, fences don't pop in and out under the cursor, and `Array`[1] doesn't read "Array1".
+  # q closes the outline (gO) or any other split; on the page itself it goes back to the list.
+  DOCS_TITLE=$title nvim -R -n -i NONE "+${line:-1}" \
+    -c 'setlocal buftype=nofile nomodifiable nospell colorcolumn= conceallevel=0' \
+    -c 'lua vim.api.nvim_buf_set_name(0, vim.env.DOCS_TITLE); vim.b.docs_page = true' \
+    -c 'lua vim.keymap.set("n", "q", function() vim.cmd((vim.b.docs_page or vim.fn.winnr("$") == 1) and "qa!" or "close") end, { nowait = true })' \
+    -c 'normal! zt' -- "$out"
+}
+
+# Render a doc page, or a fetched web page, into OUT and print the line its #section starts
+# at. dedoc's own #section rendering misses anchors on inner elements (Node's), so the
+# element with that id is marked in a copy of the page, and the mark looked for instead.
+# plain: markdown without colours, code blocks fenced (for the nvim reader).
+render() { # SLUG PATH COLS OUT [plain]
+  local slug=$1 page=${2%%#*} frag='' cols=$3 out=$4 plain=${5-} color=(-c) html line=''
+  [[ -n $plain ]] && color=()
+  [[ $2 == *#* ]] && frag=${2#*#}
+  if [[ $slug == @web ]]; then
+    html=$(web_cache "$2")
+  else
+    html=$DOCSETS/$slug/$page.html
+    if [[ ! -f $html ]]; then # let dedoc say what's wrong
+      ddoc "${color[@]}" open -c "$cols" "$slug" "$page" >"$out" 2>&1
+      echo 1
+      return 0
+    fi
+  fi
+  [[ -n $frag ]] && mark_anchor "$html" "$frag" >"$out.html" && html=$out.html
+  if [[ -n $plain ]] && lift_code "$html" "$slug" "$out.code" >"$out.lift.html"; then
+    ddoc open --html -c "$cols" "$out.lift.html" 2>&1 | put_code "$out.code" >"$out"
+    rm -f -- "$out.code" "$out.lift.html"
+  else
+    ddoc "${color[@]}" open --html -c "$cols" "$html" >"$out" 2>&1
+  fi
+  line=$(grep -n -m 1 -F "$MARK" "$out" | cut -d : -f 1)
+  sed -i "${line:+${line}s/$MARK//g;}s/$INVISIBLE//g" "$out"
+  echo "${line:-1}"
+}
+
+mark_anchor() { # HTML FRAGMENT: the page with $MARK inside the element that has the id
+  perl -e '
+    my ($file, $frag, $mark) = @ARGV;
+    open my $fh, "<", $file or exit 1;
+    local $/;
+    my $html = <$fh>;
+    (my $decoded = $frag) =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
+    for my $f ($frag, $decoded) {
+      my $q = quotemeta $f;
+      my $tag = qr/<[a-zA-Z][^>]*?\s(?:id|name)\s*=\s*(?:"$q"|\x27$q\x27|$q(?=[\s>\/]))[^>]*>/;
+      if ($html =~ s/($tag)/$1$mark/ or $html =~ s/($tag)/$1$mark/i) { print $html; exit 0 }
+    }
+    exit 1;' "$1" "$2" "$MARK"
+}
+
+# dedoc wraps long code lines mid-word, which breaks copied snippets. So for the reader each
+# <pre> (outside tables) is swapped for a placeholder line before rendering, then put back
+# verbatim as a fenced block, its language guessed for nvim's highlighting.
+lift_code() { # HTML SLUG CODEFILE: print the page with placeholders, save the code blocks
+  perl -CSD -e '
+    my ($file, $slug, $codefile) = @ARGV;
+    open my $in, "<", $file or exit 1;
+    my $html = do { local $/; <$in> };
+    (my $set = $slug) =~ s/~.*//;
+    my %default = (
+      (map { $_ => "js" } qw(javascript node dom express jest eslint vite)),
+      (map { $_ => "ts" } qw(typescript rxjs playwright vitest)),
+      (map { $_ => "bash" } qw(bash zsh git npm)),
+      react => "jsx", nextjs => "tsx", react_router => "tsx", css => "css", sass => "scss",
+      html => "html", tailwindcss => "html", svg => "xml", python => "python", go => "go",
+      lua => "lua", openjdk => "java", postgresql => "sql", jq => "jq", nginx => "nginx",
+      kubernetes => "yaml", http => "http");
+    my %alias = (javascript => "js", typescript => "ts", shell => "bash", sh => "bash",
+      zsh => "bash", console => "bash", terminal => "bash", "shell-session" => "bash",
+      text => "", plaintext => "");
+    my %ent = (lt => "<", gt => ">", amp => "&", quot => "\"", apos => "\x27", nbsp => " ",
+      hellip => "\x{2026}", mdash => "\x{2014}", ndash => "\x{2013}", rarr => "\x{2192}",
+      larr => "\x{2190}", times => "\x{d7}", lsquo => "\x{2018}", rsquo => "\x{2019}",
+      ldquo => "\x{201c}", rdquo => "\x{201d}");
+    my (@code, $tables);
+    $html =~ s{(<table\b)|(</table\s*>)|<pre\b([^>]*)>(.*?)</pre\s*>}{
+      if (defined $1) { $tables++; $1 }
+      elsif (defined $2) { $tables-- if $tables; $2 }
+      elsif ($tables) { $& }
+      else {
+        my ($attrs, $body) = ($3, $4);
+        my ($tag) = $body =~ /^\s*(<code\b[^>]*>)/i;
+        my ($lang) = ("$attrs " . ($tag // "")) =~
+          /(?:data-lang(?:uage)?=["\x27]?|\b(?:language|lang)-)([\w+#-]+)/i;
+        $lang = lc($lang // "");
+        $lang = $alias{$lang} // $lang;
+        $body =~ s{<br\s*/?>}{\n}gi;
+        $body =~ s{<[^>]*>}{}g;
+        $body =~ s{&(#x[0-9a-f]+|#[0-9]+|[a-z]+);}{
+          my $e = $1;
+          $e =~ /^#x(.+)/i ? chr hex $1 : $e =~ /^#(.+)/ ? chr $1 : $ent{$e} // "&$e;"
+        }gie;
+        $body =~ s/\A\s*\n//;
+        $body =~ s/\s+\z//;
+        $body =~ s/[ \t]+$//mg;
+        unless ($lang) {
+          my $def = $default{$set} // "";
+          $lang = $body =~ /\A\s*(?:\$ |(?:npm|npx|yarn|pnpm|bun|git|curl|brew|pip|kubectl|docker) )/
+            ? "bash" : $body =~ /\A\s*</ && $def !~ /^(?:jsx|tsx|html|xml)$/ ? "html" : $def;
+        }
+        push @code, "$lang\n$body";
+        "<p>\x{2063}docs-code-$#code\x{2063}</p>";
+      }
+    }gise;
+    open my $c, ">", $codefile or exit 1;
+    print $c join "\0", @code;
+    print $html;' "$@"
+}
+
+put_code() { # CODEFILE: the rendered page (stdin) with its placeholders back as code blocks
+  perl -CSD -e '
+    open my $c, "<", $ARGV[0] or exit 1;
+    my @code = split /\0/, do { local $/; <$c> } // "", -1;
+    my $mark = "\x{2060}\x{2063}\x{2060}";
+    sub block { my $i = shift; my ($lang, $body) = split /\n/, $code[$i] // "", 2; ($lang // "", $body // "") }
+    while (my $l = <STDIN>) {
+      chomp $l;
+      if ($l =~ /^(\s*)((?:$mark)?)\x{2063}docs-code-(\d+)\x{2063}\s*$/) {
+        my ($ind, $m) = ($1, $2);
+        my ($lang, $body) = block($3);
+        my $n = 3; # a fence longer than any inside the code
+        while ($body =~ /^[ \t]*(`{3,})/mg) { $n = length($1) + 1 if length($1) >= $n }
+        my $fence = "`" x $n;
+        print "$ind$m$fence$lang\n";
+        print(($_ eq "" ? "" : $ind) . "$_\n") for split /\n/, $body;
+        print "$ind$fence\n";
+        next;
+      }
+      $l =~ s{\x{2063}docs-code-(\d+)\x{2063}}{ my $s = (block($1))[1]; $s =~ s/\s*\n\s*/ /g; "`$s`" }ge;
+      $l =~ s/[ \t]+$//;
+      print "$l\n";
+    }' "$1"
+}
+
+# ---------------------------------------------------------------- links from a pane --
+
+descendants() { # a process and all its children, parents first
+  local pid
+  echo "$1"
+  for pid in $(pgrep -P "$1" 2>/dev/null); do descendants "$pid"; done
+}
+
+# Assistant replies of a Copilot CLI or Claude Code session running in the pane: their
+# screens are redrawn in place, so older links are only in the session transcript.
+chat_text() {
+  local pane=$1 root pid locks dir f claude='(^|/)claude( |$)|/claude-code/'
+  root=$(tmux display -p -t "$pane" '#{pane_pid}' 2>/dev/null) && [[ -n $root ]] || return 0
+  for pid in $(descendants "$root"); do
+    locks=("$HOME"/.copilot/session-state/*/inuse."$pid".lock)
+    if [[ -e ${locks[0]} ]]; then
+      # Stale locks of old sessions can carry a reused PID: take the live (newest) transcript.
+      f=$(ls -t "${locks[@]/%inuse.$pid.lock/events.jsonl}" 2>/dev/null | head -n 1)
+      [[ -n $f ]] && tail -c 3000000 "$f" |
+        jq -Rr 'fromjson? | select(.type == "assistant.message") | .data.content // empty'
+      return 0
+    fi
+    if [[ $(ps -o args= -p "$pid" 2>/dev/null) =~ $claude ]]; then
+      dir=$HOME/.claude/projects/$(tmux display -p -t "$pane" '#{pane_current_path}' | sed 's/[^A-Za-z0-9]/-/g')
+      f=$(ls -t "$dir"/*.jsonl 2>/dev/null | head -n 1)
+      [[ -n $f ]] && tail -c 3000000 "$f" |
+        jq -Rr 'fromjson? | select(.type == "assistant") | .message.content[]? | select(.type == "text") | .text'
+      return 0
+    fi
+  done
+}
+
+# ★ rows for the links in a pane's chat and screen, newest first: each link resolved to
+# the matching page of an installed doc set, else a web row.
+pane_links() {
+  local resolver
+  read -r -d '' resolver <<'PERL'
+use strict;
+use warnings;
+my ($rows, $catalog) = @ARGV;
+
+# 1. Links, newest (bottom) first: OSC 8 hyperlink targets and plain URLs.
+my (@urls, %seen);
+LINE: for my $line (reverse <STDIN>) {
+  my @found;
+  push @found, $1 while $line =~ /\e\]8;[^;\a\e]*;([^\a\e]*)/g;
+  (my $plain = $line) =~ s/\e\][^\a\e]*(?:\a|\e\\)?|\e\[[0-9;:?<=>]*[ -\/]*[\@-~]|\e[()][0-9A-Za-z]//g;
+  push @found, $1 while $plain =~ m{(https?://[^\s<>"'`|\\]+)}g;
+  for my $u (@found) {
+    1 while $u =~ s/[.,;:!?*'"]+$//    # trailing punctuation and unbalanced ) or ] (markdown)
+      || ($u =~ /\)$/ && ($u =~ tr/(//) < ($u =~ tr/)//) && chop $u)
+      || ($u =~ /\]$/ && ($u =~ tr/[//) < ($u =~ tr/]//) && chop $u);
+    my ($host) = $u =~ m{^https?://(?:[^/?#\@]*\@)?([^/?#:]+)}i or next;
+    $host = lc $host;
+    next if $host !~ /\./ || $host =~ /\.(?:local|internal|localhost|lan)$/
+      || $host =~ /^(?:127\.|0\.0\.0\.0|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+    next if $u =~ /\.(?:png|jpe?g|gif|webp|ico|svg|zip|gz|tgz|pdf)(?:[?#]|$)/i || $seen{$u}++;
+    push @urls, [$u, $host];
+    last LINE if @urls >= 30;
+  }
+}
+exit 0 unless @urls;
+
+# 2. Installed doc sets (from the index) and every doc set in the catalog.
+open my $fh, '<', $rows or die "docs: $rows: $!\n";
+my (%slugs_of, %installed, %catalog, %key);
+while (<$fh>) {
+  my ($slug) = /^[^\t]*\t([^\t]*)\t/ or next;
+  next if $installed{$slug}++;
+  push @{ $slugs_of{ $slug =~ s/~.*//r } }, $slug;
+}
+if (open my $c, '<', $catalog) {
+  local $/;
+  my $json = <$c>;
+  $catalog{ $1 =~ s/~.*//r } = 1 while $json =~ /"slug"\s*:\s*"([^"]+)"/g;
+}
+$key{ tr/_//dr } = $_ for keys %catalog, keys %slugs_of;    # react_router -> reactrouter
+
+# 3. Which doc set each link belongs to. Hosts usually name it (nodejs.org, docs.python.org,
+#    typescriptlang.org, reactrouter.com); MDN, DevDocs and GNU need their path.
+my %mdn = (css => 'css', html => 'html', javascript => 'javascript', api => 'dom', http => 'http', svg => 'svg');
+my %host_set = ('docs.oracle.com' => 'openjdk', 'stedolan.github.io' => 'jq');
+sub decode { my $s = shift // ''; $s =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ge; $s }
+my @want;
+for (@urls) {
+  my ($url, $host) = @$_;
+  my ($path, $frag) = $url =~ m{^https?://[^/?#]*([^?#]*)(?:\?[^#]*)?(?:#(.*))?}s;
+  $host =~ s/^www\.//;
+  $frag = decode($frag);
+  ($path = lc decode($path)) =~ s{\.(?:html?|php)$}{};
+  my @seg = grep { length } split m{/}, $path;
+  pop @seg if @seg && $seg[-1] eq 'index';
+  my ($base, $slug) = ($host_set{$host});
+  if ($host eq 'developer.mozilla.org') {
+    shift @seg if @seg && $seg[0] =~ /^[a-z]{2}(?:-[a-z]{2,4})?$/;    # locale
+    $base = $mdn{ $seg[2] } if @seg > 2 && $seg[0] eq 'docs' && $seg[1] eq 'web';
+  } elsif ($host eq 'devdocs.io') {
+    $slug = shift(@seg) // '';
+    $base = $slug =~ s/~.*//r;
+    undef $slug unless $slug =~ /~/;
+  } elsif ($host eq 'gnu.org' && @seg > 1 && $seg[0] eq 'software') {
+    $base = $seg[1];
+  } elsif (!$base) {
+    LABEL: for my $label (split /[.-]/, $host) {
+      for my $k ($label, $label =~ s/(?:js|lang)$//r) {
+        if (length $k && $key{$k}) { $base = $key{$k}; last LABEL }
+      }
+    }
+  }
+  undef $base if $base && !$catalog{$base} && !$slugs_of{$base};
+  push @want, { url => $url, base => $base, slug => $slug, seg => [map { tr/-_//dr } @seg],
+    frag => lc $frag, nfrag => lc($frag) =~ tr/-_//dr, raw_frag => $frag };
+}
+
+# 4. Best entry per link: most trailing path segments in common (MDN's
+#    docs/web/css/@page matches css's at-rules/@page; - and _ are ignored), then the
+#    same #fragment, then one starting with it, then a whole page, then the shortest path.
+my %want_in;
+for my $i (0 .. $#want) {
+  my $w = $want[$i];
+  next unless $w->{base} && $slugs_of{ $w->{base} };
+  push @{ $want_in{$_} }, $i for grep { !$w->{slug} || $_ eq $w->{slug} } @{ $slugs_of{ $w->{base} } };
+}
+sub better { my ($x, $y) = @_; for (0 .. $#$x) { return $x->[$_] > $y->[$_] if $x->[$_] != $y->[$_] } 0 }
+my @best;
+seek $fh, 0, 0;
+while (%want_in && defined($_ = <$fh>)) {
+  my ($slug) = /^[^\t]*\t([^\t]*)\t/ or next;
+  my $list = $want_in{$slug} or next;
+  chomp;
+  my (undef, undef, $path, $name) = split /\t/, $_, -1;
+  my ($page, $frag) = split /#/, lc $path, 2;
+  $frag //= '';
+  my @es = map { tr/-_//dr } grep { length } split m{/}, $page;
+  pop @es if @es && $es[-1] eq 'index';
+  for my $i (@$list) {
+    my ($w, $k) = ($want[$i], 0);
+    my $us = $w->{seg};
+    $k++ while $k < @es && $k < @$us && $es[-1 - $k] eq $us->[-1 - $k];
+    my $fm = $w->{frag} ne '' && $frag eq $w->{frag} ? 1 : 0;
+    # Anchors often spell out a signature: jest's #tohavebeencalledwith is #tohavebeencalledwitharg1-arg2-
+    my $fp = !$fm && length $w->{frag} >= 4 && index($frag, $w->{frag}) == 0 ? 1 : 0;
+    # Single-page manuals name the page in the fragment: gnu.org's bash.html#Shell-Parameter-Expansion
+    my $pf = !$k && $frag eq '' && @es && $w->{nfrag} ne '' && $es[-1] eq $w->{nfrag} ? 1 : 0;
+    next unless $k || $pf || (!@es && ($fm || $fp));    # root pages are matched by fragment alone
+    my @score = ($k || $pf, $fm, $fp, $frag eq '' ? 1 : 0, -length $path);
+    next if $best[$i] && !better(\@score, $best[$i]{score});
+    $best[$i] = { score => \@score, row => $_, slug => $slug, path => $path, name => $name, fm => $fm || $fp || $pf };
+  }
+}
+
+# 5. Rows: display, slug, path (#fragment kept as linked), original URL; web links add a
+#    note for the preview (the list stays short).
+my $star = "\e[33m\xe2\x98\x85\e[0m";
+my %shown;
+for my $i (0 .. $#want) {
+  my ($w, $b) = ($want[$i], $best[$i]);
+  if ($b) {
+    my ($label) = $b->{row} =~ /\e\[90m([^\e\t]+)\e\[0m\t/;
+    my ($path, $name, $section) = (@$b{qw(path name)}, '');
+    unless ($b->{fm}) {
+      $name = $path if $path =~ s/#.*//s;    # link to the page, not one of its entries
+      if ($w->{raw_frag} ne '') {
+        $path .= "#$w->{raw_frag}";
+        $section = "  #$w->{raw_frag}";
+      }
+    }
+    next if $shown{"$b->{slug}\t$path"}++;    # several links to the same page
+    printf "%s %s  \e[90m%s%s\e[0m\t%s\t%s\t%s\n", $star, $name, $label // $b->{slug}, $section, $b->{slug}, $path, $w->{url};
+  } else {
+    (my $short = $w->{url}) =~ s{^https?://(?:www\.)?}{};
+    $short = substr($short, 0, 77) . '...' if length $short > 80;
+    my $note = $w->{base} && !$slugs_of{ $w->{base} } ? "not installed: docs add $w->{base}" : '';
+    printf "%s %s  \e[90mweb\e[0m\t\@web\t%s\t%s\t%s\n", $star, $short, $w->{url}, $w->{url}, $note;
+  }
+}
+PERL
+  { chat_text "$1"; tmux capture-pane -p -J -e -S -500 -t "$1" 2>/dev/null; } |
+    perl -e "$resolver" "$ROWS" "$DEDOC_HOME/docs.json"
+}
+
+# -------------------------------------------------------------------------- web pages --
+
+web_cache() { printf '%s/web-%s.html' "$DOCS_RUN" "$(printf '%s' "$1" | cksum | cut -d ' ' -f 1)"; }
+
+fetch_web() { # download a page once per session, keeping only its main content
+  local url=$1 html
+  html=$(web_cache "$url")
+  [[ -s $html ]] && return 0
+  command -v curl >/dev/null || return 1
+  printf 'Fetching %s ...\n' "$url" >/dev/tty
+  curl -fsSL --compressed --max-time 20 -A 'Mozilla/5.0 (X11; Linux x86_64) docs' "$url" |
+    perl -0777 -pe 's/<!--.*?-->//gs;
+      s{<(script|style|svg|noscript|template|iframe|nav|footer|aside|button)\b.*?</\1\s*>}{}gis;
+      $_ = $1 if m{<main\b[^>]*>(.*)</main>}is || m{<article\b[^>]*>(.*)</article>}is
+        || m{<body\b[^>]*>(.*)</body>}is;
+      $_ = "<html><body>$_</body></html>";' >"$html.tmp" &&
+    mv -f "$html.tmp" "$html" || { rm -f -- "$html.tmp"; return 1; }
+}
+
+doc_url() { # SLUG PATH [URL]: the link it came from, else its DevDocs page
+  if [[ ${3-} == http* ]]; then
+    printf '%s\n' "$3"
+  elif [[ ${1-} == @web ]]; then
+    printf '%s\n' "${2-}"
+  else
+    printf 'https://devdocs.io/%s/%s\n' "${1-}" "${2-}"
+  fi
+}
+
+open_url() {
+  local win=/mnt/c/Windows/System32
+  if [[ -n ${BROWSER-} ]]; then
+    $BROWSER "$1"
+  elif command -v wslview >/dev/null; then
+    wslview "$1"
+  elif [[ -x $win/rundll32.exe ]]; then # WSL: the Windows default browser
+    "$win/rundll32.exe" url.dll,FileProtocolHandler "$1"
+  elif [[ $(uname) == Darwin ]]; then
+    open "$1"
+  else
+    xdg-open "$1"
+  fi >/dev/null 2>&1 &
+}
+
+copy_url() {
+  local win=/mnt/c/Windows/System32
+  if [[ -x $win/clip.exe ]]; then
+    printf '%s' "$1" | "$win/clip.exe"
+  elif command -v pbcopy >/dev/null; then
+    printf '%s' "$1" | pbcopy
+  elif command -v wl-copy >/dev/null; then
+    printf '%s' "$1" | wl-copy
+  elif command -v xclip >/dev/null; then
+    printf '%s' "$1" | xclip -selection clipboard
+  fi 2>/dev/null
+  [[ -n ${TMUX-} ]] && tmux set-buffer -- "$1" && tmux display-message "Copied $1"
+  return 0
+}
+
+# ----------------------------------------------------------------- managing doc sets --
+
+catalog() { # the DevDocs catalog (docs.json) dedoc downloads doc sets from
+  [[ -s $DEDOC_HOME/docs.json ]] || DEDOC_HOME=$DEDOC_HOME dedoc fetch ||
+    die "couldn't fetch the DevDocs catalog"
+}
+
+resolve() { # NAME -> catalog slug: exact match, else the newest NAME~version
+  jq -r --arg n "$1" '[.[].slug] | (map(select(. == $n)) + map(select(startswith($n + "~"))))[0] // empty' \
+    "$DEDOC_HOME/docs.json"
+}
+
+download() {
+  mkdir -p "$DOCSETS"
+  printf 'Downloading %d doc set(s) from devdocs.io...\n' "$#"
+  printf '%s\n' "$@" | xargs -n 1 -P 4 "$SELF" _fetch
+}
+
+# Download one doc set into a staging home, then swap it in, so a failed download never
+# leaves a half-written set behind. dedoc can hang forever on a dead connection, so a
+# download whose output stops growing for 60s is retried.
+fetch_set() {
+  local slug=$1 log try size last idle
+  STAGE=$(mktemp -d "$DEDOC_HOME/.stage.XXXXXX") || return 1
+  PID=''
+  trap 'rm -rf -- "$STAGE"' EXIT
+  trap '[[ -n $PID ]] && kill "$PID" 2>/dev/null; exit 130' INT TERM
+  mkdir "$STAGE/docsets"
+  ln -s "$DEDOC_HOME/docs.json" "$STAGE/docs.json"
+  log=$STAGE/log
+  for try in 1 2 3 4 5; do
+    rm -rf -- "$STAGE/docsets/$slug"
+    DEDOC_HOME=$STAGE dedoc download "$slug" >"$log" 2>&1 &
+    PID=$! last=-1 idle=0
+    while kill -0 "$PID" 2>/dev/null; do
+      sleep 2
+      size=$(wc -c <"$log")
+      if ((size != last)); then
+        last=$size idle=0
+      elif (((idle += 2) >= 60)); then
+        kill "$PID" 2>/dev/null
+      fi
+    done
+    if wait "$PID" && [[ -f $STAGE/docsets/$slug/index.json && ! -e $STAGE/docsets/$slug/db.json ]]; then
+      rm -rf -- "$DOCSETS/.$slug.old"
+      [[ -e $DOCSETS/$slug ]] && mv -- "$DOCSETS/$slug" "$DOCSETS/.$slug.old"
+      mv -- "$STAGE/docsets/$slug" "$DOCSETS/$slug" && rm -rf -- "$DOCSETS/.$slug.old"
+      printf 'ok      %s\n' "$slug"
+      return 0
+    fi
+    printf 'retry   %s (%d/5): %s\n' "$slug" "$try" \
+      "$(tr '\r' '\n' <"$log" | grep -v -e '^Received' -e '^Unpacked' -e '^$' | tail -n 1)"
+  done
+  printf 'FAILED  %s\n' "$slug"
+  return 1
+}
+
+sync_sets() {
+  need dedoc jq
+  catalog
+  local name slug todo=()
+  for name in "${DEFAULT_SETS[@]}"; do
+    installed "$name" && continue
+    slug=$(resolve "$name")
+    if [[ -z $slug ]]; then
+      echo "docs: skipping $name: not in the catalog" >&2
+    elif ! installed "$slug"; then
+      todo+=("$slug")
+    fi
+  done
+  ((${#todo[@]})) || { echo "All ${#DEFAULT_SETS[@]} default doc sets are installed."; return 0; }
+  download "${todo[@]}"
+}
+
+add_sets() {
+  (($#)) || die 'usage: docs add NAME...   (names: docs ls -a)'
+  need dedoc jq
+  catalog
+  local name slug todo=()
+  for name; do
+    slug=$(resolve "$name")
+    if [[ -z $slug ]]; then
+      echo "docs: no doc set named '$name' (see docs ls -a)" >&2
+    elif installed "$slug"; then
+      echo "$slug is already installed"
+    else
+      todo+=("$slug")
+    fi
+  done
+  ((${#todo[@]})) || return 0
+  download "${todo[@]}"
+}
+
+remove_sets() {
+  (($#)) || die 'usage: docs rm NAME...'
+  local name dir found valid='^[A-Za-z0-9][A-Za-z0-9_.+~-]*$'
+  for name; do
+    [[ $name =~ $valid ]] || { echo "docs: bad name '$name'" >&2; continue; }
+    found=''
+    for dir in "$DOCSETS/$name" "$DOCSETS/$name"~*; do # NAME alone removes every version
+      [[ -d $dir ]] || continue
+      rm -rf -- "$dir" && echo "removed ${dir##*/}" && found=1
+    done
+    [[ -n $found ]] || echo "docs: $name is not installed" >&2
+  done
+}
+
+update_sets() {
+  need dedoc jq
+  DEDOC_HOME=$DEDOC_HOME dedoc fetch -f || die "couldn't fetch the DevDocs catalog"
+  local slug mtime old=()
+  while read -r slug mtime; do
+    installed "$slug" && (($(cat "$DOCSETS/$slug/.dedoc_mtime" 2>/dev/null || echo 0) < mtime)) &&
+      old+=("$slug")
+  done < <(jq -r 'reduce .[] as $d ({}; .[$d.slug] //= $d.mtime) | to_entries[] | "\(.key) \(.value)"' \
+    "$DEDOC_HOME/docs.json") # a slug listed twice (vitest) is the first one, as for dedoc
+  ((${#old[@]})) || { echo 'All doc sets are up to date.'; return 0; }
+  download "${old[@]}"
+}
+
+list_sets() { # one per line, to grep
+  local slug
+  if [[ ${1-} == -a ]]; then
+    need jq
+    catalog
+    jq -r '[.[].slug] | unique[]' "$DEDOC_HOME/docs.json" | while read -r slug; do
+      if installed "$slug"; then printf '%s  (installed)\n' "$slug"; else printf '%s\n' "$slug"; fi
+    done
+  else
+    for slug in $(ls "$DOCSETS" 2>/dev/null); do
+      installed "$slug" && printf '%s\n' "$slug"
+    done
+  fi
+  return 0
+}
+
+case ${1-} in
+-h | --help) usage ;;
+sync) sync_sets ;;
+add) shift && add_sets "$@" ;;
+rm | remove) shift && remove_sets "$@" ;;
+update) update_sets ;;
+ls | list) shift && list_sets "$@" ;;
+_preview) shift && preview "$@" ;;
+_read) shift && read_page "$@" ;;
+_open) shift && open_url "$(doc_url "$@")" ;;
+_copy) shift && copy_url "$(doc_url "$@")" ;;
+_fetch) fetch_set "$2" ;;
+_links) index_stale && build_index; pane_links "$2" ;; # debug: the ★ rows for a pane
+*) browse "$@" ;;
+esac
