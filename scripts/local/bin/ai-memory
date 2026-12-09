@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Personal AI memory: a private git repo holding the user profile, learned lessons,
+# and session retros used by the self-improve skill (Copilot CLI and Claude Code).
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: ai-memory where
+       ai-memory init
+       ai-memory retro --title TITLE [--project NAME] [--agent NAME] [--dry-run] < body.md
+       ai-memory commit [MESSAGE]
+
+  where    print the memory directory
+  init     create the directory, git repo, and empty profile.md / lessons.md
+  retro    write retros/YYYY-MM-DD-HHMM-<slug>.md from stdin, commit it, print its path
+  commit   commit all pending memory changes (no-op if none; archive/ is git-ignored)
+
+Directory: $AI_MEMORY_DIR, else ~/personal/ai-memory. Never pushed by this script.
+EOF
+}
+
+die() {
+  echo "ai-memory: $*" >&2
+  exit 1
+}
+
+need_value() {
+  [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"
+}
+
+yaml_str() {
+  local s=${1//[$'\n\r\t']/ }
+  s=${s//\\/\\\\}
+  printf '"%s"' "${s//\"/\\\"}"
+}
+
+mem_dir() {
+  printf '%s\n' "${AI_MEMORY_DIR:-$HOME/personal/ai-memory}"
+}
+
+require_repo() {
+  local dir
+  dir=$(mem_dir)
+  [[ -d $dir/.git ]] || die "no memory repo at $dir (run: ai-memory init)"
+  printf '%s\n' "$dir"
+}
+
+git_commit() {
+  local dir=$1 msg=$2
+  git -C "$dir" add -A
+  if git -C "$dir" diff --cached --quiet; then
+    echo "ai-memory: nothing to commit" >&2
+    return 0
+  fi
+  git -C "$dir" commit -q -m "$msg"
+  git -C "$dir" log -1 --format='%h %s'
+}
+
+cmd_init() {
+  local dir
+  dir=$(mem_dir)
+  mkdir -p "$dir/retros"
+  [[ -d $dir/.git ]] || git -C "$dir" init -q -b main
+  [[ -f $dir/.gitignore ]] || printf 'archive/\n' >"$dir/.gitignore"
+  local f
+  for f in profile coding-style decisions lessons; do
+    [[ -f $dir/$f.md ]] || printf '# %s\n' "$f" >"$dir/$f.md"
+  done
+  touch "$dir/retros/.gitkeep"
+  git_commit "$dir" "init ai-memory"
+  printf '%s\n' "$dir"
+}
+
+cmd_retro() {
+  local title="" project="" agent="" dry_run=false
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -t | --title) need_value "$@"; title=$2; shift 2 ;;
+      -p | --project) need_value "$@"; project=$2; shift 2 ;;
+      -a | --agent) need_value "$@"; agent=$2; shift 2 ;;
+      -n | --dry-run) dry_run=true; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *) usage >&2; die "unknown argument: $1" ;;
+    esac
+  done
+  [[ -n $title ]] || die "--title is required"
+  [[ ! -t 0 ]] || die "pipe the retro body on stdin (see --help)"
+
+  local body
+  body=$(cat)
+  [[ -n ${body//[[:space:]]/} ]] || die "retro body is empty"
+
+  if [[ -z $project ]]; then
+    project=$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")
+  fi
+
+  local slug
+  slug=$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+  slug=${slug:0:60}
+  slug=${slug%-}
+  [[ -n $slug ]] || slug=retro
+
+  local dir stamp path n=2
+  dir=$(require_repo)
+  stamp=$(date '+%Y-%m-%d-%H%M')
+  path="$dir/retros/$stamp-$slug.md"
+  while [[ -e $path ]]; do
+    path="$dir/retros/$stamp-$slug-$n.md"
+    n=$((n + 1))
+  done
+
+  render() {
+    printf -- '---\ndate: %s\ntitle: %s\nproject: %s\n' "$(date '+%Y-%m-%d')" "$(yaml_str "$title")" "$(yaml_str "$project")"
+    [[ -z $agent ]] || printf 'agent: %s\n' "$(yaml_str "$agent")"
+    printf -- '---\n\n%s\n' "$body"
+  }
+
+  if $dry_run; then
+    printf '%s\n' "$path"
+    render
+    return 0
+  fi
+
+  (set -o noclobber; render >"$path")
+  git_commit "$dir" "retro: $title" >/dev/null
+  printf '%s\n' "$path"
+}
+
+[[ $# -gt 0 ]] || { usage >&2; exit 1; }
+cmd=$1
+shift
+case $cmd in
+  where | --where | -w) mem_dir ;;
+  init) cmd_init ;;
+  retro) cmd_retro "$@" ;;
+  commit) git_commit "$(require_repo)" "${1:-update memory}" ;;
+  -h | --help | help) usage ;;
+  *) usage >&2; die "unknown command: $cmd" ;;
+esac

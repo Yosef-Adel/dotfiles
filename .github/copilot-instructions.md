@@ -71,8 +71,8 @@ This repo also contains configs for: tmux, zsh, wezterm, karabiner, yabai, skhd,
 
 ## AI Workflow (`ai/`)
 
-Stow package for the `learn` (Socratic tutor) and `ship` (plan → implement → tuicr review) modes used by Copilot CLI and Claude Code — see `ai/README.md`.
+Stow package for a self-improvement loop used by plain Copilot CLI and Claude Code — see `ai/README.md`.
 
-- Agents: `ai/.copilot/agents/*.agent.md`; own skills: `ai/.agents/skills/` (Claude gets relative symlinks in `ai/.claude/skills/`).
-- Shell entry points: `learn` / `ship` in `zsh/.zshrc`; helpers `ai-note` and `ai-skills-install` in `scripts/local/bin/`.
+- Global instructions: `ai/.copilot/instructions/self-improve.instructions.md` (Claude gets it as `ai/.claude/CLAUDE.md`, a relative symlink). Own skills: `ai/.agents/skills/` (Claude gets relative symlinks in `ai/.claude/skills/`).
+- Memory lives outside this repo in a private git repo (`ai-memory where`, default `~/personal/ai-memory`); helpers `ai-memory` and `ai-skills-install` are in `scripts/local/bin/`.
 - Third-party skills are listed in `ai/skills.txt`, not vendored. Keep the repo public-safe: no usernames, employer details, or vault contents.

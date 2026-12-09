@@ -1,6 +1,6 @@
 ---
 name: tuicr-review
-description: Run a review loop with the user in tuicr (terminal diff reviewer) — hand off uncommitted changes for review, read their comments, address each one, reply in tuicr, and repeat until they approve. Use in ship mode after implementing and verifying a change, or when the user says they left review comments in tuicr.
+description: Run a review loop with the user in tuicr (terminal diff reviewer) — hand off uncommitted changes for review, read their comments, address each one, reply in tuicr, and repeat until they approve. Use after implementing and verifying a non-trivial change, or when the user says they left review comments in tuicr.
 ---
 
 # tuicr review loop
@@ -31,7 +31,7 @@ The user reviews your uncommitted changes in `tuicr` and leaves comments; you ad
 Reply to each comment where it was left, so the user sees the answer on their next pass:
 
 ```bash
-tuicr review add --repo . --session '<slug>' --username 'Copilot (ship)' \
+tuicr review add --repo . --session '<slug>' --username 'Copilot' \
   --target-file '<path>' --line <start_line> --side <side> \
   'Fixed: moved the retry logic into useRetry (src/hooks/useRetry.ts:12).'
 ```
@@ -39,7 +39,7 @@ tuicr review add --repo . --session '<slug>' --username 'Copilot (ship)' \
 - Range comment (`end_line` > `start_line`): add `--end-line <end_line>`.
 - File-level comment (`path` set, no line): pass only `--target-file`.
 - Review-level comment (`path` null): drop the target flags.
-- Running in Claude Code: use `--username 'Claude (ship)'`.
+- Running in Claude Code: use `--username 'Claude'`.
 - Keep each reply to one or two lines: what you changed (with file:line), or why you didn't.
 
 Then post a short summary in chat, one line per comment. Add your replies while tuicr is closed, then reopen it for the user's next pass: if `$TMUX` is set, run `tmux new-window -c "$PWD" 'tuicr -w'` again; otherwise ask the user to reopen `tuicr -w`. Hand back as in step 1 (summarise, ask them to quit with `q` and reply "done" or "approved"), and wait.
