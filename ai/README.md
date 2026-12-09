@@ -1,6 +1,6 @@
 # AI workflow
 
-Two modes for AI coding assistants: **learn**, a Socratic tutor, and **ship**, which plans, implements, then iterates on your review. Both run in GitHub Copilot CLI (default) or Claude Code, share the same skills, and read and write notes in an Obsidian vault.
+Three modes for AI coding assistants: **learn**, a Socratic tutor; **ship**, which plans, implements, then iterates on your review; and **review**, which reviews changes for you. All run in GitHub Copilot CLI (default) or Claude Code, share the same skills, and read and write notes in an Obsidian vault.
 
 ## Usage
 
@@ -8,14 +8,15 @@ Two modes for AI coding assistants: **learn**, a Socratic tutor, and **ship**, w
 |---|---|
 | `learn [args]` | Start Copilot CLI with the `learn` agent. |
 | `ship [args]` | Start Copilot CLI with the `ship` agent. |
-| `learn -c`, `ship -c` | Same mode in Claude Code (`-g` forces Copilot). |
-| `/agent` | Switch to `learn` or `ship` inside a running Copilot session. |
+| `review [target]` | Start Copilot CLI with the `review` agent and review at once: no target is your local changes; otherwise a PR number or URL, a branch, or a commit (`review 123`). |
+| `learn -c`, `ship -c`, `review -c` | Same mode in Claude Code (`-g` forces Copilot). |
+| `/agent` | Switch between `learn`, `ship`, and `review` inside a running Copilot session. |
 
 Other arguments go to the CLI, e.g. `learn -i "start: JavaScript closures"`.
 
 | Variable | Purpose |
 |---|---|
-| `AI_LEARN_CLI`, `AI_SHIP_CLI` | `copilot` (default) or `claude`: the CLI each mode starts. |
+| `AI_LEARN_CLI`, `AI_SHIP_CLI`, `AI_REVIEW_CLI` | `copilot` (default) or `claude`: the CLI each mode starts. |
 | `AI_AGENTS_DIR` | The vault's `07 Agents/` folder, if it isn't found automatically. |
 
 ### learn
@@ -28,6 +29,16 @@ You try first; it answers with questions and a hint ladder (question → concept
 2. Implements and verifies (tests, lint, build). Never commits unless asked.
 3. Review loop: opens `tuicr -w` in a new tmux window (or asks you to run it). Comment, quit tuicr, and say **"done"**. It fixes or answers each comment, replies in tuicr, and hands back, until you say **"approved"**.
 4. Saves a producing note about the concepts used. If the task produced a durable decision, it proposes a `knowledge/` update and writes it only after your yes.
+
+### review
+
+Read-only: it never edits, commits, or posts to GitHub unless you ask.
+
+1. Resolves the target (`git diff HEAD`, `gh pr diff`, a branch, or a commit) and reads the intent, the full changed files, and the repo's own rules.
+2. Loads `code-reviewer` plus the skills matching what the diff touches (NestJS, React, UI and accessibility, Tailwind, Material UI, monorepo, docs).
+3. Reports a verdict (approve, approve with comments, request changes) and findings ranked blocker, important, suggestion, nit, each with `path:line` and a fix. Run `ship` to act on them.
+
+Pre-approved commands are read-only: `git diff/show/log/status/blame` and `gh pr view/diff/checks`.
 
 ## Vault
 
@@ -45,7 +56,7 @@ The `07 Agents/` folder of the first vault found at `/mnt/c/Users/*/Documents/Se
 | `.claude/skills/*` | `~/.claude/skills/` | Relative symlinks to the same skills, for Claude Code. |
 | `skills.txt` | not stowed | Third-party skills, installed with `ai-skills-install`. |
 
-Related files: `scripts/local/bin/ai-note`, `scripts/local/bin/ai-skills-install`, and the `learn`/`ship` functions in `zsh/.zshrc`.
+Related files: `scripts/local/bin/ai-note`, `scripts/local/bin/ai-skills-install`, and the `learn`/`ship`/`review` functions in `zsh/.zshrc`.
 
 ## Setup
 

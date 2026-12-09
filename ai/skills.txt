@@ -3,6 +3,10 @@
 # Format: <source> <skill>
 vercel-labs/skills find-skills
 google-gemini/gemini-cli code-reviewer
+vercel-labs/agent-skills vercel-react-best-practices
+vercel-labs/agent-skills vercel-composition-patterns
+vercel-labs/agent-skills web-design-guidelines
+vercel-labs/agent-skills writing-guidelines
 nexu-io/open-design design-review
 nexu-io/open-design frontend-design
 mui/material-ui material-ui-styling
