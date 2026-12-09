@@ -20,6 +20,7 @@ return {
 				graphql = { "prettier" },
 
 				lua = { "stylua" },
+				rust = { "rustfmt" },
 				python = { "isort", "black" },
 			},
 

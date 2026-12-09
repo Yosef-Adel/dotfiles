@@ -9,6 +9,8 @@ return {
 				auto_install = true,
 				ensure_installed = {
 					"go",
+					"rust",
+					"toml",
 					"javascript",
 					"typescript",
 					"tsx",

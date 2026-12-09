@@ -96,8 +96,12 @@ return {
 					"bashls",
 					"eslint",
 					"pyright",
+					"rust_analyzer",
 				},
-				automatic_installation = { exclude = { "jdtls" } },
+				-- Only enable the servers we explicitly configure below.
+				-- Prevents mason-lspconfig from auto-enabling other installed
+				-- servers (e.g. powershell_es) that may be missing runtimes.
+				automatic_enable = false,
 			})
 
 			-- Configure servers using new vim.lsp.config API (Neovim 0.11+)
@@ -113,6 +117,16 @@ return {
 				},
 			}
 
+			vim.lsp.config["rust_analyzer"] = {
+				capabilities = capabilities,
+				settings = {
+					["rust-analyzer"] = {
+						check = { command = "clippy" },
+						cargo = { allFeatures = true },
+					},
+				},
+			}
+
 			-- Configure other servers with default settings
 			local servers = { "ts_ls", "html", "cssls", "tailwindcss", "jsonls", "bashls", "eslint", "pyright" }
 			for _, server in ipairs(servers) do
@@ -121,19 +135,20 @@ return {
 				}
 			end
 
-			-- Auto-enable LSP servers when their filetypes are detected
-			vim.api.nvim_create_autocmd("FileType", {
-				group = vim.api.nvim_create_augroup("UserLspStart", {}),
-				callback = function(args)
-					-- Enable LSP for known servers
-					local servers_to_enable =
-						{ "lua_ls", "ts_ls", "html", "cssls", "tailwindcss", "jsonls", "bashls", "eslint", "pyright" }
-					for _, server in ipairs(servers_to_enable) do
-						if not vim.lsp.get_clients({ bufnr = args.buf, name = server })[1] then
-							vim.lsp.enable(server)
-						end
-					end
-				end,
+			-- Enable configured LSP servers. vim.lsp.enable registers its own
+			-- internal FileType trigger, so it must be called ONCE here — not
+			-- inside a FileType autocmd (that recurses via doautoall -> E218).
+			vim.lsp.enable({
+				"lua_ls",
+				"ts_ls",
+				"html",
+				"cssls",
+				"tailwindcss",
+				"jsonls",
+				"bashls",
+				"eslint",
+				"pyright",
+				"rust_analyzer",
 			})
 
 			-- Linting
@@ -168,6 +183,7 @@ return {
 					"eslint-lsp",
 					"json-lsp",
 					"bash-language-server",
+					"rust-analyzer",
 
 					-- Formatters
 					"prettier",
@@ -178,11 +194,6 @@ return {
 					-- Linters
 					"pylint",
 					"cspell",
-
-					-- Java
-					"jdtls",
-					"java-debug-adapter",
-					"java-test",
 				},
 				auto_update = true,
 				run_on_start = true,
