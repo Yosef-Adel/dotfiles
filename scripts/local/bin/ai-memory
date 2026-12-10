@@ -1,139 +1,1216 @@
-#!/usr/bin/env bash
-# Personal AI memory: a private git repo holding the user profile, learned lessons,
-# and session retros used by the self-improve skill (Copilot CLI and Claude Code).
-set -euo pipefail
+#!/usr/bin/env python3
+"""ai-memory: the self-improvement harness for Copilot CLI and Claude Code.
 
-usage() {
-  cat <<'EOF'
-Usage: ai-memory where
-       ai-memory init
-       ai-memory retro --title TITLE [--project NAME] [--agent NAME] [--dry-run] < body.md
-       ai-memory commit [MESSAGE]
+A private git repo (default ~/personal/ai-memory) holds what the agent knows about
+the user and what it has learned from its own mistakes. This tool is the only
+writer the hooks and the self-improve skill need:
 
-  where    print the memory directory
-  init     create the directory, git repo, and empty profile.md / lessons.md
-  retro    write retros/YYYY-MM-DD-HHMM-<slug>.md from stdin, commit it, print its path
-  commit   commit all pending memory changes (no-op if none; archive/ is git-ignored)
+  context     what to inject at session start (rules, relevant lessons, exemplars)
+  hook        hook handler for both agents (capture signals, run guards, inject context)
+  lesson      add / hit / promote / retire / list lessons (tiered: lesson -> rule -> guard)
+  guard       list guards, or check one command against them
+  signals     show auto-captured signals (corrections, failures, blocks, edits)
+  drift       diff files the agent wrote against what the user changed afterwards
+  exemplars   mine the user's own code from git as style references per language
+  eval        snapshot past tasks and re-run them to measure the agent over time
+  reflect     weekly consolidation report: promote, prune, merge, eval
+  retro       save a session retro; commit; init; where
 
-Directory: $AI_MEMORY_DIR, else ~/personal/ai-memory. Never pushed by this script.
-EOF
+Only the standard library is used. Nothing here ever pushes the memory repo.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+TODAY = dt.date.today().isoformat()
+NOW = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+
+LANG_BY_EXT = {
+    ".ts": "typescript", ".tsx": "typescript", ".js": "javascript", ".jsx": "javascript",
+    ".go": "go", ".lua": "lua", ".rs": "rust", ".py": "python", ".sh": "shell",
+    ".zsh": "shell", ".css": "css", ".scss": "css", ".sql": "sql", ".md": "markdown",
 }
+SKIP_DIRS = {"node_modules", ".git", "dist", "build", "target", ".next", "coverage",
+             "vendor", ".venv", "__pycache__", "archive"}
+CORRECTION_PATTERNS = [
+    r"\bi (told|asked|said)( you)?\b", r"\b(again|still)\b.*\b(not|don't|dont|wrong)\b",
+    r"^(no|nope|wrong|stop|revert|undo)\b", r"\bdon'?t (do|add|use|touch|commit|push)\b",
+    r"\bwhy did you\b", r"\bthat'?s (not|wrong)\b", r"\bnot what i (asked|meant|want)",
+    r"\bremove the co.?author", r"\bhow many times\b",
+]
+WRAPUP_PATTERNS = [r"\bwrap ?up\b", r"\bretro\b", r"\bend (the )?session\b", r"\bdone for today\b"]
+RULE_HITS = 2          # a lesson that bit twice becomes an always-on rule
+PRUNE_DAYS = 120       # a lesson never hit again in this long is a prune candidate
+REFLECT_DAYS = 7
 
-die() {
-  echo "ai-memory: $*" >&2
-  exit 1
-}
 
-need_value() {
-  [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"
-}
+# ----------------------------------------------------------------------------- paths
 
-yaml_str() {
-  local s=${1//[$'\n\r\t']/ }
-  s=${s//\\/\\\\}
-  printf '"%s"' "${s//\"/\\\"}"
-}
+def mem_dir() -> Path:
+    return Path(os.environ.get("AI_MEMORY_DIR", Path.home() / "personal" / "ai-memory"))
 
-mem_dir() {
-  printf '%s\n' "${AI_MEMORY_DIR:-$HOME/personal/ai-memory}"
-}
 
-require_repo() {
-  local dir
-  dir=$(mem_dir)
-  [[ -d $dir/.git ]] || die "no memory repo at $dir (run: ai-memory init)"
-  printf '%s\n' "$dir"
-}
+def require_repo() -> Path:
+    d = mem_dir()
+    if not (d / ".git").is_dir():
+        die(f"no memory repo at {d} (run: ai-memory init)")
+    return d
 
-git_commit() {
-  local dir=$1 msg=$2
-  git -C "$dir" add -A
-  if git -C "$dir" diff --cached --quiet; then
-    echo "ai-memory: nothing to commit" >&2
-    return 0
-  fi
-  git -C "$dir" commit -q -m "$msg"
-  git -C "$dir" log -1 --format='%h %s'
-}
 
-cmd_init() {
-  local dir
-  dir=$(mem_dir)
-  mkdir -p "$dir/retros"
-  [[ -d $dir/.git ]] || git -C "$dir" init -q -b main
-  [[ -f $dir/.gitignore ]] || printf 'archive/\n' >"$dir/.gitignore"
-  local f
-  for f in profile coding-style decisions lessons; do
-    [[ -f $dir/$f.md ]] || printf '# %s\n' "$f" >"$dir/$f.md"
-  done
-  touch "$dir/retros/.gitkeep"
-  git_commit "$dir" "init ai-memory"
-  printf '%s\n' "$dir"
-}
+def die(msg: str, code: int = 1) -> None:
+    print(f"ai-memory: {msg}", file=sys.stderr)
+    sys.exit(code)
 
-cmd_retro() {
-  local title="" project="" agent="" dry_run=false
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      -t | --title) need_value "$@"; title=$2; shift 2 ;;
-      -p | --project) need_value "$@"; project=$2; shift 2 ;;
-      -a | --agent) need_value "$@"; agent=$2; shift 2 ;;
-      -n | --dry-run) dry_run=true; shift ;;
-      -h | --help) usage; exit 0 ;;
-      *) usage >&2; die "unknown argument: $1" ;;
-    esac
-  done
-  [[ -n $title ]] || die "--title is required"
-  [[ ! -t 0 ]] || die "pipe the retro body on stdin (see --help)"
 
-  local body
-  body=$(cat)
-  [[ -n ${body//[[:space:]]/} ]] || die "retro body is empty"
+def sh(args: list[str], cwd: Path | None = None, check: bool = False, input_: str | None = None) -> str:
+    r = subprocess.run(args, cwd=cwd, text=True, capture_output=True, input=input_)
+    if check and r.returncode:
+        die(f"{' '.join(args)} failed:\n{r.stderr.strip()}")
+    return r.stdout
 
-  if [[ -z $project ]]; then
-    project=$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")
-  fi
 
-  local slug
-  slug=$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
-  slug=${slug:0:60}
-  slug=${slug%-}
-  [[ -n $slug ]] || slug=retro
+def git_commit(d: Path, msg: str) -> str | None:
+    sh(["git", "add", "-A"], cwd=d)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=d).returncode == 0:
+        return None
+    sh(["git", "commit", "-q", "-m", msg], cwd=d, check=True)
+    return sh(["git", "log", "-1", "--format=%h %s"], cwd=d).strip()
 
-  local dir stamp path n=2
-  dir=$(require_repo)
-  stamp=$(date '+%Y-%m-%d-%H%M')
-  path="$dir/retros/$stamp-$slug.md"
-  while [[ -e $path ]]; do
-    path="$dir/retros/$stamp-$slug-$n.md"
-    n=$((n + 1))
-  done
 
-  render() {
-    printf -- '---\ndate: %s\ntitle: %s\nproject: %s\n' "$(date '+%Y-%m-%d')" "$(yaml_str "$title")" "$(yaml_str "$project")"
-    [[ -z $agent ]] || printf 'agent: %s\n' "$(yaml_str "$agent")"
-    printf -- '---\n\n%s\n' "$body"
-  }
+def slugify(s: str, n: int = 60) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+    return s[:n].rstrip("-") or "item"
 
-  if $dry_run; then
-    printf '%s\n' "$path"
-    render
-    return 0
-  fi
 
-  (set -o noclobber; render >"$path")
-  git_commit "$dir" "retro: $title" >/dev/null
-  printf '%s\n' "$path"
-}
+def read_json(p: Path, default):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, json.JSONDecodeError):
+        return default
 
-[[ $# -gt 0 ]] || { usage >&2; exit 1; }
-cmd=$1
-shift
-case $cmd in
-  where | --where | -w) mem_dir ;;
-  init) cmd_init ;;
-  retro) cmd_retro "$@" ;;
-  commit) git_commit "$(require_repo)" "${1:-update memory}" ;;
-  -h | --help | help) usage ;;
-  *) usage >&2; die "unknown command: $cmd" ;;
-esac
+
+def write_json(p: Path, data) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def append_jsonl(p: Path, rec: dict) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def read_jsonl(p: Path) -> list[dict]:
+    out = []
+    try:
+        for line in p.read_text().splitlines():
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def days_since(date_str: str | None) -> int:
+    if not date_str:
+        return 10**6
+    try:
+        return (dt.date.today() - dt.date.fromisoformat(date_str[:10])).days
+    except ValueError:
+        return 10**6
+
+
+# ----------------------------------------------------------------------------- project detection
+
+def git_top(cwd: Path) -> Path | None:
+    out = sh(["git", "rev-parse", "--show-toplevel"], cwd=cwd).strip()
+    return Path(out) if out else None
+
+
+def detect_project(cwd: Path) -> dict:
+    """Project name, languages and frameworks for a working directory."""
+    top = git_top(cwd) or cwd
+    langs: Counter[str] = Counter()
+    frameworks: set[str] = set()
+    seen = 0
+    for root, dirs, files in os.walk(top):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")]
+        depth = len(Path(root).relative_to(top).parts)
+        if depth > 4:
+            dirs[:] = []
+        for f in files:
+            lang = LANG_BY_EXT.get(Path(f).suffix)
+            if lang:
+                langs[lang] += 1
+            seen += 1
+        if seen > 4000:
+            break
+    for marker, fw in [("go.mod", "go"), ("Cargo.toml", "rust"), ("pnpm-workspace.yaml", "monorepo"),
+                       ("init.lua", "neovim"), ("docker-compose.yml", "docker"), ("Dockerfile", "docker")]:
+        if (top / marker).exists():
+            frameworks.add(fw)
+    pkg = read_json(top / "package.json", {})
+    deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})} if isinstance(pkg, dict) else {}
+    for dep, fw in [("react", "react"), ("@nestjs/core", "nestjs"), ("next", "nextjs"), ("electron", "electron"),
+                    ("rxjs", "rxjs"), ("@reduxjs/toolkit", "redux"), ("@mui/material", "mui"),
+                    ("react-native", "react-native"), ("vitest", "vitest"), ("jest", "jest")]:
+        if dep in deps:
+            frameworks.add(fw)
+    main_langs = [l for l, _ in langs.most_common(3) if l != "markdown"]
+    work = any(str(top).startswith(str(Path.home() / d)) for d in ("dev", "devops")) or "/mnt/c/" in str(top)
+    return {"name": top.name, "root": str(top), "languages": main_langs,
+            "frameworks": sorted(frameworks), "work": work,
+            "tags": sorted(set(main_langs) | frameworks | {top.name})}
+
+
+# ----------------------------------------------------------------------------- lessons store
+
+def lessons_path(d: Path) -> Path:
+    return d / "lessons.json"
+
+
+def load_lessons(d: Path) -> list[dict]:
+    return read_json(lessons_path(d), [])
+
+
+def save_lessons(d: Path, lessons: list[dict]) -> None:
+    write_json(lessons_path(d), lessons)
+    render_lessons_md(d, lessons)
+
+
+def render_lessons_md(d: Path, lessons: list[dict]) -> None:
+    """Human-readable view of lessons.json (generated; don't edit by hand)."""
+    lines = ["# Lessons", "",
+             "Generated from `lessons.json` by `ai-memory lesson ...`; edit through the CLI.",
+             "Tiers: **rule** (always loaded, violated twice or marked critical) > lesson (loaded when tags match) > retired.",
+             "A `guard` is a script in `guards/` that blocks the mistake before it happens.", ""]
+    for tier, title in [("rule", "Rules (always on)"), ("lesson", "Lessons (by tag)"), ("retired", "Retired")]:
+        items = [l for l in lessons if l.get("tier", "lesson") == tier]
+        if not items:
+            continue
+        lines += [f"## {title}", ""]
+        for l in sorted(items, key=lambda x: (-x.get("hits", 0), x["id"])):
+            tags = " ".join(f"#{t}" for t in l.get("tags", []))
+            meta = f"hits {l.get('hits', 0)}, learned {l.get('created', '?')}"
+            if l.get("last_hit"):
+                meta += f", last {l['last_hit']}"
+            if l.get("guard"):
+                meta += f", guard `{l['guard']}`"
+            lines.append(f"- `{l['id']}` **{l['rule']}** {l.get('why', '')} {tags} _({meta})_".replace("  ", " "))
+        lines.append("")
+    (d / "lessons.md").write_text("\n".join(lines))
+
+
+def find_lesson(lessons: list[dict], ident: str) -> dict:
+    for l in lessons:
+        if l["id"] == ident:
+            return l
+    die(f"no lesson with id {ident!r}")
+
+
+def lesson_add(d: Path, rule: str, why: str, tags: list[str], tier: str, ident: str | None, guard: str | None) -> dict:
+    lessons = load_lessons(d)
+    ident = ident or slugify(rule, 40)
+    if any(l["id"] == ident for l in lessons):
+        die(f"lesson {ident!r} exists (use `lesson hit {ident}` or `lesson edit`)")
+    item = {"id": ident, "rule": rule.strip(), "why": why.strip(), "tags": sorted(set(tags)),
+            "tier": tier, "created": TODAY, "hits": 1, "last_hit": TODAY}
+    if guard:
+        item["guard"] = guard
+    lessons.append(item)
+    save_lessons(d, lessons)
+    return item
+
+
+def lesson_hit(d: Path, ident: str, note: str | None = None) -> dict:
+    lessons = load_lessons(d)
+    l = find_lesson(lessons, ident)
+    l["hits"] = l.get("hits", 0) + 1
+    l["last_hit"] = TODAY
+    if note:
+        l.setdefault("history", []).append({"date": TODAY, "note": note})
+    if l.get("tier") == "lesson" and l["hits"] >= RULE_HITS:
+        l["tier"] = "rule"
+        l.setdefault("history", []).append({"date": TODAY, "note": "auto-promoted to rule"})
+    if l.get("tier") == "retired":
+        l["tier"] = "lesson"
+    save_lessons(d, lessons)
+    return l
+
+
+def relevant_lessons(lessons: list[dict], tags: set[str], agent: str | None) -> tuple[list[dict], list[dict]]:
+    rules = [l for l in lessons if l.get("tier") == "rule"]
+    matched = []
+    for l in lessons:
+        if l.get("tier") != "lesson":
+            continue
+        ltags = set(l.get("tags", []))
+        if "always" in ltags or (agent and agent in ltags) or ltags & tags:
+            matched.append(l)
+    return rules, matched
+
+
+# ----------------------------------------------------------------------------- guards
+
+def guards_dir(d: Path) -> Path:
+    return d / "guards"
+
+
+def list_guards(d: Path) -> list[dict]:
+    out = []
+    for p in sorted(guards_dir(d).glob("*")):
+        if not p.is_file() or not os.access(p, os.X_OK):
+            continue
+        meta = {"name": p.name, "path": str(p), "tools": ["bash"], "lesson": None}
+        for line in p.read_text(errors="ignore").splitlines()[:15]:
+            m = re.match(r"#\s*(lesson|tools|why):\s*(.+)", line)
+            if m:
+                key, val = m.group(1), m.group(2).strip()
+                meta[key] = val.split(",") if key == "tools" else val
+        out.append(meta)
+    return out
+
+
+def run_guards(d: Path, tool: str, tool_input, cwd: str, count_hit: bool = True) -> tuple[str | None, str | None]:
+    """Return (guard_name, reason) of the first guard that denies, else (None, None)."""
+    payload = json.dumps({"tool": tool, "input": tool_input, "cwd": cwd})
+    for g in list_guards(d):
+        if tool not in [t.strip() for t in g["tools"]] and "*" not in g["tools"]:
+            continue
+        try:
+            r = subprocess.run([g["path"], tool], input=payload, text=True, capture_output=True, timeout=5,
+                               env={**os.environ, "AI_MEMORY_DIR": str(d)})
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 2:
+            reason = (r.stderr.strip() or r.stdout.strip() or f"blocked by guard {g['name']}")
+            if count_hit and g.get("lesson"):
+                try:
+                    lesson_hit(d, g["lesson"], f"guard {g['name']} blocked a {tool} call")
+                except SystemExit:
+                    pass
+            return g["name"], reason
+    return None, None
+
+
+# ----------------------------------------------------------------------------- signals
+
+def signals_dir(d: Path) -> Path:
+    return d / "signals"
+
+
+def session_file(d: Path, session_id: str) -> Path:
+    return signals_dir(d) / TODAY[:7] / f"{session_id or 'unknown'}.jsonl"
+
+
+def record(d: Path, session_id: str, kind: str, **fields) -> None:
+    append_jsonl(session_file(d, session_id), {"t": NOW, "kind": kind, **fields})
+
+
+def all_signals(d: Path, since_days: int | None = None) -> list[dict]:
+    out = []
+    for p in sorted(signals_dir(d).glob("*/*.jsonl")):
+        recs = read_jsonl(p)
+        for r in recs:
+            r["_session"] = p.stem
+        out += recs
+    if since_days is not None:
+        out = [r for r in out if days_since(r.get("t", "")[:10]) <= since_days]
+    return out
+
+
+def session_summary(recs: list[dict]) -> dict:
+    kinds = Counter(r["kind"] for r in recs)
+    return {
+        "prompts": kinds.get("prompt", 0), "corrections": kinds.get("correction", 0),
+        "failures": kinds.get("tool_failure", 0), "blocks": kinds.get("guard_block", 0),
+        "edits": len({r.get("path") for r in recs if r["kind"] == "edit"}),
+        "retro": kinds.get("retro", 0) > 0, "ended": kinds.get("session_end", 0) > 0,
+        "project": next((r.get("project") for r in recs if r.get("project")), None),
+        "agent": next((r.get("agent") for r in recs if r.get("agent")), None),
+        "started": recs[0]["t"] if recs else None,
+    }
+
+
+def open_sessions(d: Path, limit: int = 3) -> list[tuple[str, dict]]:
+    """Recent ended sessions that had corrections or failures but no retro."""
+    by: dict[str, list[dict]] = defaultdict(list)
+    for r in all_signals(d, since_days=30):
+        by[r["_session"]].append(r)
+    out = []
+    for sid, recs in by.items():
+        s = session_summary(recs)
+        if s["ended"] and not s["retro"] and (s["corrections"] or s["failures"] >= 3 or s["blocks"]):
+            out.append((sid, s))
+    out.sort(key=lambda x: x[1]["started"] or "", reverse=True)
+    return out[:limit]
+
+
+# ----------------------------------------------------------------------------- context
+
+def head(path: Path, max_lines: int) -> str:
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[:max_lines])
+
+
+def build_context(d: Path, cwd: Path, agent: str | None, full: bool = False) -> str:
+    proj = detect_project(cwd)
+    tags = set(proj["tags"])
+    lessons = load_lessons(d)
+    rules, matched = relevant_lessons(lessons, tags, agent)
+    out = [f"# AI memory for this user (auto-loaded from {d})",
+           f"Project: {proj['name']} [{', '.join(proj['languages'] + proj['frameworks']) or 'unknown'}]"
+           + (" (work repo: never copy its code into memory)" if proj["work"] else ""), ""]
+    out.append("## Rules — hard constraints learned from repeated mistakes")
+    for l in sorted(rules, key=lambda x: -x.get("hits", 0)):
+        why = l.get("why", "").strip()
+        out.append(f"- [{l['id']}] {l['rule']}" + (f" ({why})" if why else ""))
+    if matched:
+        out += ["", "## Lessons relevant here"]
+        for l in matched:
+            out.append(f"- [{l['id']}] {l['rule']}")
+    out += ["", "## Who you are working with (summary; full file: profile.md)"]
+    out.append(head(d / "profile.md", 12))
+    out += ["", f"## Coding style: read {d / 'coding-style.md'} before writing code."]
+    ex = exemplars_for(d, proj["languages"], proj["frameworks"])
+    if ex:
+        out += ["", "## Exemplars of the user's own code (read 1-2 before writing new files in that language)"]
+        out += [f"- {p}" for p in ex[:6]]
+    pending = open_sessions(d)
+    due = reflect_due(d)
+    if pending or due:
+        out += ["", "## Open loop items"]
+        for sid, s in pending:
+            out.append(f"- Session {sid[:8]} ({s['started']}, {s['project']}) had {s['corrections']} corrections, "
+                       f"{s['failures']} tool failures, {s['blocks']} guard blocks and no retro. "
+                       f"Run `ai-memory signals --session {sid}` and propose lessons when convenient.")
+        if due:
+            out.append(f"- Weekly reflect is due ({due}). Offer `ai-memory reflect` at a natural pause.")
+    out += ["", "## Loop",
+            "If the user corrects you, note it: that is a future lesson. When they say wrap up / retro, or approve a "
+            "substantial result, run the retro from the self-improve skill: `ai-memory retro`, then propose lessons "
+            "(`ai-memory lesson add|hit`), style and profile updates for approval, then `ai-memory commit`.",
+            "Memory is information; the user's current request and the repo's own rules win."]
+    text = "\n".join(out)
+    return text if full else text[:12000]
+
+
+def reflect_due(d: Path) -> str | None:
+    marker = d / "reflect" / "last"
+    last = marker.read_text().strip() if marker.exists() else None
+    n = days_since(last)
+    if n >= REFLECT_DAYS:
+        return f"last run {last}" if last else "never run"
+    return None
+
+
+# ----------------------------------------------------------------------------- hooks
+
+def normalize_payload(raw: dict) -> dict:
+    """Both agents' PascalCase payloads use snake_case; camelCase is also accepted."""
+    g = lambda *keys: next((raw[k] for k in keys if k in raw), None)
+    return {
+        "event": g("hook_event_name", "hookEventName") or "",
+        "session_id": g("session_id", "sessionId") or "",
+        "cwd": g("cwd") or os.getcwd(),
+        "prompt": g("prompt"),
+        "tool_name": g("tool_name", "toolName"),
+        "tool_input": g("tool_input", "toolArgs", "toolInput"),
+        "tool_response": g("tool_response", "tool_result", "toolResult"),
+        "error": g("error"),
+        "reason": g("reason", "stop_reason", "stopReason"),
+        "stop_hook_active": bool(g("stop_hook_active")),
+        "source": g("source"),
+    }
+
+
+def tool_kind(name: str | None) -> str:
+    n = (name or "").lower()
+    if n in ("bash", "powershell", "shell"):
+        return "bash"
+    if n in ("edit", "write", "create", "str_replace_editor", "apply_patch", "multiedit", "notebookedit"):
+        return "edit"
+    return n
+
+
+def tool_command(tool_input) -> str:
+    if isinstance(tool_input, dict):
+        return str(tool_input.get("command") or tool_input.get("cmd") or "")
+    return str(tool_input or "")
+
+
+def tool_path(tool_input) -> str | None:
+    if isinstance(tool_input, dict):
+        for k in ("file_path", "path", "filePath", "notebook_path"):
+            if tool_input.get(k):
+                return str(tool_input[k])
+    return None
+
+
+def snapshot(d: Path, path: str) -> str | None:
+    """Store the agent-written version of a file (git-ignored) and return its hash."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(data) > 200_000:
+        return None
+    h = hashlib.sha1(data).hexdigest()
+    p = signals_dir(d) / "snapshots" / h
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    return h
+
+
+def emit(agent: str, event: str, *, context: str | None = None, deny: str | None = None,
+         block: str | None = None) -> None:
+    out: dict = {}
+    if agent == "claude":
+        if context:
+            out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
+        if deny:
+            out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                          "permissionDecisionReason": deny}}
+        if block:
+            out = {"decision": "block", "reason": block}
+    else:
+        if context:
+            out["additionalContext"] = context
+        if deny:
+            out.update({"permissionDecision": "deny", "permissionDecisionReason": deny})
+        if block:
+            out.update({"decision": "block", "reason": block})
+    if out:
+        print(json.dumps(out))
+
+
+def cmd_hook(a: argparse.Namespace) -> None:
+    d = mem_dir()
+    if not (d / ".git").is_dir():
+        return
+    try:
+        raw = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        return
+    p = normalize_payload(raw)
+    event = (a.event or p["event"] or "").lower().replace("_", "")
+    agent = a.agent
+    cwd = Path(p["cwd"])
+    sid = p["session_id"]
+    proj = detect_project(cwd)["name"] if event in ("sessionstart", "userpromptsubmit", "sessionend") else None
+    base = {"agent": agent, "project": proj} if proj else {"agent": agent}
+
+    if event == "sessionstart":
+        record(d, sid, "session_start", cwd=str(cwd), source=p["source"], **base)
+        emit(agent, "SessionStart", context=build_context(d, cwd, agent))
+
+    elif event in ("userpromptsubmit", "userpromptsubmitted"):
+        prompt = (p["prompt"] or "").strip()
+        low = prompt.lower()
+        record(d, sid, "prompt", text=prompt[:500], **base)
+        hit = next((pat for pat in CORRECTION_PATTERNS if re.search(pat, low)), None)
+        if hit and len(prompt) < 600:
+            record(d, sid, "correction", text=prompt[:500], pattern=hit, **base)
+            emit(agent, "UserPromptSubmit", context=(
+                "[ai-memory] This message looks like a correction. Acknowledge it briefly, fix it, and remember it "
+                "for the retro. If it repeats a lesson that already exists, record `ai-memory lesson hit <id>` now."))
+        elif any(re.search(pat, low) for pat in WRAPUP_PATTERNS):
+            record(d, sid, "wrapup_requested", **base)
+            emit(agent, "UserPromptSubmit", context=(
+                "[ai-memory] The user wants to wrap up. Run the retro from the self-improve skill "
+                "(ai-memory retro, propose lessons/style/profile updates for approval, ai-memory commit)."))
+
+    elif event == "pretooluse":
+        kind = tool_kind(p["tool_name"])
+        guard, reason = run_guards(d, kind, p["tool_input"], str(cwd))
+        if guard:
+            record(d, sid, "guard_block", guard=guard, tool=kind, command=tool_command(p["tool_input"])[:300], **base)
+            emit(agent, "PreToolUse", deny=f"[ai-memory guard {guard}] {reason}")
+
+    elif event == "posttooluse":
+        kind = tool_kind(p["tool_name"])
+        if kind == "edit":
+            path = tool_path(p["tool_input"])
+            if path:
+                record(d, sid, "edit", path=path, **base)
+        elif kind == "bash":
+            cmd = tool_command(p["tool_input"])
+            if re.search(r"\bgit (commit|push|rebase|reset --hard|checkout|switch)\b", cmd):
+                record(d, sid, "git", command=cmd[:300], **base)
+
+    elif event == "posttoolusefailure":
+        err = p["error"]
+        if isinstance(err, dict):
+            err = err.get("message") or json.dumps(err)
+        record(d, sid, "tool_failure", tool=tool_kind(p["tool_name"]),
+               command=tool_command(p["tool_input"])[:300], error=str(err or "")[:300], **base)
+
+    elif event == "stop":
+        recs = read_jsonl(session_file(d, sid))
+        wrap = any(r["kind"] == "wrapup_requested" for r in recs)
+        done = any(r["kind"] == "retro" for r in recs)
+        if wrap and not done and not p["stop_hook_active"]:
+            emit(agent, "Stop", block="The user asked to wrap up but no retro was saved. Run `ai-memory retro` "
+                                       "and propose memory updates (self-improve skill) before finishing.")
+
+    elif event == "sessionend":
+        recs = read_jsonl(session_file(d, sid))
+        touched = sorted({r["path"] for r in recs if r["kind"] == "edit" and r.get("path")})
+        files = []
+        for path in touched:
+            h = snapshot(d, path)
+            if h:
+                files.append({"path": path, "sha1": h})
+        record(d, sid, "session_end", reason=p["reason"], files=files, **base)
+        git_commit(d, f"signals: session {sid[:8]}")
+
+
+# ----------------------------------------------------------------------------- drift
+
+def drift_report(d: Path, since_days: int = 30, show_diff: bool = False) -> list[dict]:
+    """Files the agent wrote that the user changed afterwards: the purest style signal."""
+    out = []
+    seen = set()
+    for r in all_signals(d, since_days):
+        if r["kind"] != "session_end":
+            continue
+        for f in r.get("files", []):
+            key = (f["path"], f["sha1"])
+            if key in seen:
+                continue
+            seen.add(key)
+            p = Path(f["path"])
+            if not p.exists():
+                out.append({"path": f["path"], "status": "deleted", "session": r["_session"]})
+                continue
+            try:
+                cur = hashlib.sha1(p.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            if cur == f["sha1"]:
+                continue
+            snap = signals_dir(d) / "snapshots" / f["sha1"]
+            item = {"path": f["path"], "status": "changed", "session": r["_session"], "t": r["t"]}
+            if snap.exists():
+                diff = sh(["git", "diff", "--no-index", "--stat", "--", str(snap), str(p)])
+                item["stat"] = diff.strip().splitlines()[-1] if diff.strip() else ""
+                if show_diff:
+                    item["diff"] = sh(["git", "diff", "--no-index", "--", str(snap), str(p)])
+            out.append(item)
+    return out
+
+
+# ----------------------------------------------------------------------------- exemplars
+
+def exemplars_for(d: Path, langs: list[str], frameworks: list[str]) -> list[str]:
+    idx = read_json(d / "exemplars" / "index.json", [])
+    want = set(langs) | set(frameworks)
+    scored = []
+    for e in idx:
+        score = len(want & set(e.get("tags", [])))
+        if score:
+            scored.append((score, e["path"]))
+    scored.sort(reverse=True)
+    return [str(d / p) for _, p in scored]
+
+
+def cmd_exemplars_mine(a: argparse.Namespace) -> None:
+    d = require_repo()
+    repo = Path(a.repo).expanduser().resolve()
+    if not (repo / ".git").is_dir():
+        die(f"{repo} is not a git repo")
+    proj = detect_project(repo)
+    if proj["work"] and not a.allow_work:
+        die(f"{repo} looks like a work repo; refusing (pass --allow-work if you are sure it is yours to copy)")
+    authors = a.author or []
+    log_args = ["git", "log", "--name-only", "--format=%H", "--no-merges", "-n", "2000"]
+    for au in authors:
+        log_args += ["--author", au]
+    counts: Counter[str] = Counter()
+    for line in sh(log_args, cwd=repo).splitlines():
+        line = line.strip()
+        if line and not re.fullmatch(r"[0-9a-f]{40}", line):
+            counts[line] += 1
+    picked = []
+    per_lang: Counter[str] = Counter()
+    for path, n in counts.most_common():
+        lang = LANG_BY_EXT.get(Path(path).suffix)
+        if not lang or lang in ("markdown", "sql") or any(part in SKIP_DIRS for part in Path(path).parts):
+            continue
+        if re.search(r"(lock|generated|\.d\.ts$|\.min\.|snap$|package\.json$|lazy-lock)", path):
+            continue
+        fp = repo / path
+        if not fp.is_file():
+            continue
+        lines = fp.read_text(errors="ignore").count("\n")
+        if not (a.min_lines <= lines <= a.max_lines):
+            continue
+        if per_lang[lang] >= a.per_lang:
+            continue
+        per_lang[lang] += 1
+        picked.append((path, lang, n, lines))
+    idx = [e for e in read_json(d / "exemplars" / "index.json", []) if e.get("repo") != proj["name"]]
+    for old in (d / "exemplars").glob(f"*/{proj['name']}--*"):
+        old.unlink()
+    for path, lang, n, lines in picked:
+        dest = d / "exemplars" / lang / f"{proj['name']}--{path.replace('/', '__')}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        src = (repo / path).read_text(errors="ignore")
+        dest.write_text(f"// exemplar from {proj['name']}:{path} ({n} commits by the user, {lines} lines)\n{src}"
+                        if lang not in ("python", "shell", "lua") else
+                        f"# exemplar from {proj['name']}:{path} ({n} commits by the user, {lines} lines)\n{src}")
+        tags = sorted({lang, proj["name"], *proj["frameworks"]})
+        idx.append({"path": str(dest.relative_to(d)), "repo": proj["name"], "source": path,
+                    "tags": tags, "commits": n, "lines": lines, "mined": TODAY})
+    write_json(d / "exemplars" / "index.json", idx)
+    render_exemplar_index(d, idx)
+    print(f"{len(picked)} exemplars from {proj['name']}: " + ", ".join(f"{l}={c}" for l, c in per_lang.items()))
+
+
+def render_exemplar_index(d: Path, idx: list[dict]) -> None:
+    lines = ["# Exemplars", "", "The user's own code, mined from their git history (`ai-memory exemplars mine <repo>`).",
+             "Read one or two for the language you are about to write in; match their shape, naming and size.", ""]
+    by_lang: dict[str, list[dict]] = defaultdict(list)
+    for e in idx:
+        by_lang[e["path"].split("/")[1]].append(e)
+    for lang in sorted(by_lang):
+        lines += [f"## {lang}", ""]
+        for e in sorted(by_lang[lang], key=lambda x: -x["commits"]):
+            lines.append(f"- `{e['path']}` — {e['repo']}:{e['source']} ({e['commits']} commits, {e['lines']} lines)")
+        lines.append("")
+    (d / "exemplars" / "README.md").write_text("\n".join(lines))
+
+
+# ----------------------------------------------------------------------------- evals
+
+def evals_dir(d: Path) -> Path:
+    return d / "evals"
+
+
+def cmd_eval_add(a: argparse.Namespace) -> None:
+    d = require_repo()
+    repo = Path(a.repo or ".").expanduser().resolve()
+    commit = sh(["git", "rev-parse", a.commit], cwd=repo, check=True).strip()
+    base = sh(["git", "rev-parse", f"{commit}^"], cwd=repo, check=True).strip()
+    subject = sh(["git", "log", "-1", "--format=%s", commit], cwd=repo).strip()
+    task = a.task or subject
+    ident = a.id or f"{TODAY}-{slugify(subject, 40)}"
+    tdir = evals_dir(d) / "tasks" / ident
+    if tdir.exists():
+        die(f"eval {ident} exists")
+    tdir.mkdir(parents=True)
+    (tdir / "expected.diff").write_text(sh(["git", "diff", base, commit], cwd=repo))
+    remote = sh(["git", "remote", "get-url", "origin"], cwd=repo).strip()
+    write_json(tdir / "task.json", {"id": ident, "repo": str(repo), "remote": remote, "base": base,
+                                    "commit": commit, "task": task, "created": TODAY,
+                                    "files": sh(["git", "diff", "--name-only", base, commit], cwd=repo).split()})
+    print(f"{ident}: base {base[:8]} → {commit[:8]}, {len(read_json(tdir / 'task.json', {})['files'])} files")
+
+
+def diff_lines(diff: str) -> tuple[set[str], set[str], set[str]]:
+    files, added, removed = set(), set(), set()
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            files.add(line[6:])
+        elif line.startswith("+") and not line.startswith("+++"):
+            s = line[1:].strip()
+            if s:
+                added.add(s)
+        elif line.startswith("-") and not line.startswith("---"):
+            s = line[1:].strip()
+            if s:
+                removed.add(s)
+    return files, added, removed
+
+
+def jaccard(x: set, y: set) -> float:
+    return len(x & y) / len(x | y) if (x | y) else 1.0
+
+
+def score_diff(expected: str, actual: str) -> dict:
+    ef, ea, er = diff_lines(expected)
+    af, aa, ar = diff_lines(actual)
+    return {"files": round(jaccard(ef, af), 2), "added": round(jaccard(ea, aa), 2),
+            "removed": round(jaccard(er, ar), 2), "size_ratio": round((len(aa) + len(ar)) / max(1, len(ea) + len(er)), 2),
+            "expected_files": sorted(ef), "actual_files": sorted(af)}
+
+
+def cmd_eval_run(a: argparse.Namespace) -> None:
+    d = require_repo()
+    ids = a.ids or [p.name for p in sorted((evals_dir(d) / "tasks").glob("*")) if p.is_dir()]
+    if not ids:
+        die("no evals (add one with: ai-memory eval add <commit> --repo <path>)")
+    results_dir = evals_dir(d) / "results" / TODAY
+    results_dir.mkdir(parents=True, exist_ok=True)
+    for ident in ids:
+        tdir = evals_dir(d) / "tasks" / ident
+        task = read_json(tdir / "task.json", None)
+        if not task:
+            print(f"skip {ident}: missing task.json")
+            continue
+        src = Path(task["repo"])
+        if not (src / ".git").is_dir():
+            print(f"skip {ident}: repo {src} missing")
+            continue
+        wt = Path(tempfile.mkdtemp(prefix=f"ai-eval-{slugify(ident, 20)}-"))
+        sh(["git", "worktree", "add", "--detach", str(wt), task["base"]], cwd=src, check=True)
+        try:
+            prompt = (f"{task['task']}\n\nImplement this directly in this repository. Do not commit. "
+                      f"Work in the style this codebase already uses.")
+            if a.agent == "claude":
+                cmd = ["claude", "-p", prompt, "--permission-mode", "acceptEdits"]
+            else:
+                cmd = ["copilot", "-p", prompt, "--allow-all-tools", "--trust-folder", "-s"]
+            print(f"[{ident}] running {a.agent} in {wt} ...")
+            try:
+                r = subprocess.run(cmd, cwd=wt, text=True, capture_output=True, timeout=a.timeout)
+                transcript = r.stdout[-20000:] + ("\n--- stderr ---\n" + r.stderr[-5000:] if r.stderr else "")
+            except subprocess.TimeoutExpired:
+                transcript = f"TIMEOUT after {a.timeout}s"
+            sh(["git", "add", "-A"], cwd=wt)
+            actual = sh(["git", "diff", "--cached"], cwd=wt)
+            expected = (tdir / "expected.diff").read_text()
+            score = score_diff(expected, actual)
+            (results_dir / f"{ident}.{a.agent}.diff").write_text(actual)
+            (results_dir / f"{ident}.{a.agent}.log").write_text(transcript)
+            write_json(results_dir / f"{ident}.{a.agent}.json", {"id": ident, "agent": a.agent, "date": TODAY, **score})
+            print(f"[{ident}] files {score['files']}  added {score['added']}  removed {score['removed']}  "
+                  f"size x{score['size_ratio']}")
+        finally:
+            sh(["git", "worktree", "remove", "--force", str(wt)], cwd=src)
+            shutil.rmtree(wt, ignore_errors=True)
+    print(f"results in {results_dir}. Grade style by reading <id>.<agent>.diff next to tasks/<id>/expected.diff.")
+
+
+def eval_history(d: Path) -> list[dict]:
+    out = []
+    for p in sorted((evals_dir(d) / "results").glob("*/*.json")):
+        out.append(read_json(p, {}))
+    return out
+
+
+# ----------------------------------------------------------------------------- reflect
+
+def cmd_reflect(a: argparse.Namespace) -> None:
+    d = require_repo()
+    since = a.since
+    lessons = load_lessons(d)
+    sigs = all_signals(d, since)
+    by: dict[str, list[dict]] = defaultdict(list)
+    for r in sigs:
+        by[r["_session"]].append(r)
+    sessions = {sid: session_summary(recs) for sid, recs in by.items()}
+    corrections = [r for r in sigs if r["kind"] == "correction"]
+    failures = [r for r in sigs if r["kind"] == "tool_failure"]
+    blocks = [r for r in sigs if r["kind"] == "guard_block"]
+    drift = drift_report(d, since)
+    guards = {g["name"] for g in list_guards(d)}
+
+    promote = [l for l in lessons if l.get("tier") == "lesson" and l.get("hits", 0) >= RULE_HITS]
+    need_guard = [l for l in lessons if l.get("tier") == "rule" and not l.get("guard")
+                  and days_since(l.get("last_hit")) <= since and l.get("hits", 0) >= RULE_HITS + 1]
+    prune = [l for l in lessons if l.get("tier") == "lesson" and days_since(l.get("last_hit") or l.get("created")) > PRUNE_DAYS]
+    merge = []
+    by_tags: dict[tuple, list[dict]] = defaultdict(list)
+    for l in lessons:
+        if l.get("tier") != "retired":
+            by_tags[tuple(sorted(l.get("tags", [])))].append(l)
+    for tags, group in by_tags.items():
+        if len(group) >= 4:
+            merge.append((tags, group))
+    evals = eval_history(d)
+    retros = sorted((d / "retros").glob("*.md"))
+    retros = [p for p in retros if days_since(p.name[:10]) <= since]
+
+    report = {
+        "period_days": since, "sessions": len(sessions),
+        "sessions_without_retro": [sid for sid, s in sessions.items() if s["ended"] and not s["retro"]],
+        "corrections": [{"session": r["_session"][:8], "t": r["t"], "text": r.get("text", "")[:200]} for r in corrections],
+        "tool_failures": Counter((r.get("tool"), (r.get("error") or "")[:60]) for r in failures).most_common(8),
+        "guard_blocks": Counter(r.get("guard") for r in blocks).most_common(),
+        "drift": drift,
+        "retros": [p.name for p in retros],
+        "candidates": {
+            "promote_to_rule": [l["id"] for l in promote],
+            "add_guard": [l["id"] for l in need_guard],
+            "prune": [l["id"] for l in prune],
+            "merge_groups": [{"tags": list(t), "ids": [l["id"] for l in g]} for t, g in merge],
+        },
+        "lessons_total": len(lessons), "rules": sum(1 for l in lessons if l.get("tier") == "rule"),
+        "guards": sorted(guards), "evals": evals[-10:],
+    }
+    if a.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+    else:
+        print(render_reflect(report, d))
+    if not a.dry_run:
+        (d / "reflect").mkdir(exist_ok=True)
+        (d / "reflect" / "last").write_text(TODAY + "\n")
+        (d / "reflect" / f"{TODAY}.md").write_text(render_reflect(report, d))
+
+
+def render_reflect(r: dict, d: Path) -> str:
+    L = [f"# Reflect — {TODAY} (last {r['period_days']} days)", "",
+         f"Sessions: {r['sessions']}  ·  without retro: {len(r['sessions_without_retro'])}  ·  "
+         f"corrections: {len(r['corrections'])}  ·  guard blocks: {sum(n for _, n in r['guard_blocks'])}  ·  "
+         f"retros: {len(r['retros'])}  ·  lessons: {r['lessons_total']} ({r['rules']} rules, {len(r['guards'])} guards)", ""]
+    if r["corrections"]:
+        L += ["## Corrections the user had to make (each one is a lesson candidate)"]
+        L += [f"- {c['t']} [{c['session']}] {c['text']}" for c in r["corrections"]]
+        L.append("")
+    if r["tool_failures"]:
+        L += ["## Repeated tool failures"]
+        L += [f"- {n}× {tool}: {err}" for (tool, err), n in r["tool_failures"]]
+        L.append("")
+    if r["guard_blocks"]:
+        L += ["## Guard blocks (the rule still gets attempted; the guard is doing its job)"]
+        L += [f"- {n}× {g}" for g, n in r["guard_blocks"]]
+        L.append("")
+    if r["drift"]:
+        L += ["## Drift: files the agent wrote that the user changed afterwards (style signals)"]
+        L += [f"- {x['path']} ({x['status']}{', ' + x['stat'] if x.get('stat') else ''}) — "
+              f"`ai-memory drift --diff --path {x['path']}`" for x in r["drift"][:15]]
+        L.append("")
+    c = r["candidates"]
+    L += ["## Candidates (propose these to the user; apply only what they approve)"]
+    L += [f"- promote to rule: `ai-memory lesson promote {i}`" for i in c["promote_to_rule"]]
+    L += [f"- rule `{i}` still fires: write a guard script in guards/ (see guards/README.md) and link it with "
+          f"`ai-memory lesson edit {i} --guard <name>`" for i in c["add_guard"]]
+    L += [f"- prune (not hit in {PRUNE_DAYS}+ days): `ai-memory lesson retire {i}`" for i in c["prune"]]
+    L += [f"- merge {len(g['ids'])} lessons tagged {g['tags']}: {', '.join(g['ids'])}" for g in c["merge_groups"]]
+    if not any(c.values()):
+        L.append("- nothing automatic; review corrections and drift above for new lessons or style notes")
+    L.append("")
+    if r["evals"]:
+        L += ["## Evals (last runs)"]
+        L += [f"- {e.get('date')} {e.get('id')} [{e.get('agent')}]: files {e.get('files')} added {e.get('added')} "
+              f"removed {e.get('removed')} size x{e.get('size_ratio')}" for e in r["evals"]]
+    else:
+        L += ["## Evals", "- none yet. Snapshot a task you finished by hand: `ai-memory eval add <commit> --repo <path>`; "
+              "run weekly with `ai-memory eval run`."]
+    L += ["", "Next: for each approved item apply it, then `ai-memory commit \"reflect: ...\"`."]
+    return "\n".join(L)
+
+
+# ----------------------------------------------------------------------------- retro / init / misc
+
+def cmd_retro(a: argparse.Namespace) -> None:
+    d = require_repo()
+    if sys.stdin.isatty():
+        die("pipe the retro body on stdin")
+    body = sys.stdin.read()
+    if not body.strip():
+        die("retro body is empty")
+    project = a.project or detect_project(Path.cwd())["name"]
+    slug = slugify(a.title)
+    stamp = dt.datetime.now().strftime("%Y-%m-%d-%H%M")
+    path = d / "retros" / f"{stamp}-{slug}.md"
+    n = 2
+    while path.exists():
+        path = d / "retros" / f"{stamp}-{slug}-{n}.md"
+        n += 1
+    fm = [f"date: {TODAY}", f"title: {json.dumps(a.title)}", f"project: {json.dumps(project)}"]
+    if a.agent:
+        fm.append(f"agent: {a.agent}")
+    if a.session:
+        fm.append(f"session: {a.session}")
+    text = "---\n" + "\n".join(fm) + "\n---\n\n" + body.rstrip() + "\n"
+    if a.dry_run:
+        print(path)
+        print(text)
+        return
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text)
+    if a.session:
+        record(d, a.session, "retro", path=str(path.relative_to(d)), agent=a.agent)
+    git_commit(d, f"retro: {a.title}")
+    print(path)
+
+
+def cmd_init(a: argparse.Namespace) -> None:
+    d = mem_dir()
+    for sub in ("retros", "signals", "guards", "exemplars", "evals/tasks", "evals/results", "reflect"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+    if not (d / ".git").is_dir():
+        sh(["git", "init", "-q", "-b", "main"], cwd=d, check=True)
+    gi = d / ".gitignore"
+    wanted = ["archive/", "signals/snapshots/", "evals/results/*/*.log"]
+    existing = gi.read_text().splitlines() if gi.exists() else []
+    gi.write_text("\n".join(existing + [w for w in wanted if w not in existing]) + "\n")
+    for name, title in [("profile", "Profile"), ("coding-style", "Coding style"), ("decisions", "Decisions")]:
+        p = d / f"{name}.md"
+        if not p.exists():
+            p.write_text(f"# {title}\n")
+    if not lessons_path(d).exists():
+        save_lessons(d, [])
+    for sub in ("retros", "signals", "evals/tasks", "evals/results", "reflect"):
+        (d / sub / ".gitkeep").touch()
+    (d / "guards" / "README.md").write_text(GUARDS_README)
+    print(git_commit(d, "init ai-memory") or f"{d} already initialised")
+    print(d)
+
+
+GUARDS_README = """# Guards
+
+Executable scripts here run on every tool call (PreToolUse hook, both agents) before
+the tool executes. They are the enforcement tier: a lesson the agent still breaks
+after it became a rule gets a guard so it physically cannot happen again.
+
+Contract:
+- header comments: `# lesson: <lesson-id>` (hit is recorded on block), `# tools: bash,edit` (default bash), `# why: ...`
+- argv[1] = tool kind (`bash`, `edit`, or other tool name); stdin = JSON `{"tool","input","cwd"}`
+  where `input.command` is the shell command for bash and `input.file_path`/`input.path` for edits.
+- exit 2 to DENY with the reason on stderr; any other exit allows. Keep it under a second.
+"""
+
+
+def cmd_lesson(a: argparse.Namespace) -> None:
+    d = require_repo()
+    if a.sub == "add":
+        item = lesson_add(d, a.rule, a.why or "", a.tags or [], a.tier, a.id, a.guard)
+        print(f"added {item['id']} [{item['tier']}] tags={','.join(item['tags'])}")
+    elif a.sub == "hit":
+        l = lesson_hit(d, a.id, a.note)
+        print(f"{l['id']}: hits {l['hits']}, tier {l['tier']}")
+    elif a.sub in ("promote", "retire", "demote"):
+        lessons = load_lessons(d)
+        l = find_lesson(lessons, a.id)
+        l["tier"] = {"promote": "rule", "retire": "retired", "demote": "lesson"}[a.sub]
+        l.setdefault("history", []).append({"date": TODAY, "note": f"{a.sub} by user"})
+        save_lessons(d, lessons)
+        print(f"{l['id']}: tier {l['tier']}")
+    elif a.sub == "edit":
+        lessons = load_lessons(d)
+        l = find_lesson(lessons, a.id)
+        if a.rule:
+            l["rule"] = a.rule
+        if a.why is not None:
+            l["why"] = a.why
+        if a.tags:
+            l["tags"] = sorted(set(a.tags))
+        if a.guard:
+            l["guard"] = a.guard
+        save_lessons(d, lessons)
+        print(f"{l['id']}: updated")
+    elif a.sub == "list":
+        lessons = load_lessons(d)
+        if a.tags:
+            lessons = [l for l in lessons if set(a.tags) & set(l.get("tags", []))]
+        if a.json:
+            print(json.dumps(lessons, indent=2, ensure_ascii=False))
+            return
+        for l in sorted(lessons, key=lambda x: ({"rule": 0, "lesson": 1}.get(x.get("tier"), 2), -x.get("hits", 0))):
+            print(f"{l.get('tier', 'lesson'):7} {l.get('hits', 0):3}  {l['id']:36} {l['rule'][:90]}")
+    elif a.sub == "import":
+        n = import_lessons_md(d, Path(a.file))
+        print(f"imported {n} lessons")
+
+
+def import_lessons_md(d: Path, path: Path) -> int:
+    """One-time import of the old hand-written lessons.md bullets."""
+    lessons = load_lessons(d)
+    ids = {l["id"] for l in lessons}
+    section = "general"
+    n = 0
+    for line in path.read_text().splitlines():
+        if line.startswith("## "):
+            section = slugify(line[3:])
+            continue
+        m = re.match(r"-\s+\*\*(.+?)\*\*\s*(.*?)\s*(?:_\((\d{4}-\d{2}-\d{2})\)_)?\s*$", line)
+        if not m:
+            continue
+        rule, why, date = m.group(1), m.group(2), m.group(3) or TODAY
+        ident = slugify(rule, 40)
+        if ident in ids:
+            continue
+        lessons.append({"id": ident, "rule": rule, "why": why, "tags": [section], "tier": "lesson",
+                        "created": date, "hits": 1, "last_hit": date})
+        ids.add(ident)
+        n += 1
+    save_lessons(d, lessons)
+    return n
+
+
+def cmd_signals(a: argparse.Namespace) -> None:
+    d = require_repo()
+    if a.session:
+        files = list(signals_dir(d).glob(f"*/{a.session}*.jsonl"))
+        if not files:
+            die(f"no signals for session {a.session}")
+        for r in read_jsonl(files[0]):
+            extra = {k: v for k, v in r.items() if k not in ("t", "kind", "agent", "project")}
+            print(f"{r['t']} {r['kind']:16} {json.dumps(extra, ensure_ascii=False)[:160]}")
+        return
+    by: dict[str, list[dict]] = defaultdict(list)
+    for r in all_signals(d, a.since):
+        by[r["_session"]].append(r)
+    rows = sorted(((sid, session_summary(recs)) for sid, recs in by.items()), key=lambda x: x[1]["started"] or "")
+    for sid, s in rows:
+        flag = "" if s["retro"] else ("  ← no retro" if (s["corrections"] or s["failures"] >= 3) else "")
+        print(f"{s['started']}  {sid[:8]}  {str(s['agent'] or ''):8} {str(s['project'] or ''):20} "
+              f"prompts {s['prompts']:3}  corr {s['corrections']:2}  fail {s['failures']:2}  "
+              f"block {s['blocks']:2}  edits {s['edits']:3}{flag}")
+
+
+def cmd_drift(a: argparse.Namespace) -> None:
+    d = require_repo()
+    items = drift_report(d, a.since, show_diff=a.diff)
+    if a.path:
+        items = [x for x in items if x["path"] == a.path or x["path"].endswith(a.path)]
+    if not items:
+        print("no drift: nothing the agent wrote has been changed since")
+        return
+    for x in items:
+        print(f"{x['path']}  [{x['status']}]  {x.get('stat', '')}")
+        if a.diff and x.get("diff"):
+            print(x["diff"])
+
+
+def cmd_context(a: argparse.Namespace) -> None:
+    d = require_repo()
+    print(build_context(d, Path(a.cwd or os.getcwd()).resolve(), a.agent, full=True))
+
+
+def cmd_guard(a: argparse.Namespace) -> None:
+    d = require_repo()
+    if a.sub == "list":
+        for g in list_guards(d):
+            print(f"{g['name']:24} tools={','.join(g['tools'])}  lesson={g.get('lesson')}  {g.get('why', '')}")
+    elif a.sub == "check":
+        name, reason = run_guards(d, "bash", {"command": a.command}, os.getcwd(), count_hit=False)
+        print(f"DENY by {name}: {reason}" if name else "allow")
+        sys.exit(2 if name else 0)
+
+
+# ----------------------------------------------------------------------------- main
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="ai-memory", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+
+    sp.add_parser("where", help="print the memory directory")
+    sp.add_parser("init", help="create or upgrade the memory repo layout")
+
+    p = sp.add_parser("context", help="print the session-start context for a directory")
+    p.add_argument("--cwd")
+    p.add_argument("--agent", choices=["copilot", "claude"])
+
+    p = sp.add_parser("hook", help="hook handler; reads the event payload on stdin")
+    p.add_argument("agent", choices=["copilot", "claude"])
+    p.add_argument("event", nargs="?", help="override the event name from the payload")
+
+    p = sp.add_parser("lesson", help="manage lessons")
+    ls = p.add_subparsers(dest="sub", required=True)
+    q = ls.add_parser("add"); q.add_argument("rule"); q.add_argument("--why", default="")
+    q.add_argument("--tags", nargs="*", default=[]); q.add_argument("--tier", choices=["lesson", "rule"], default="lesson")
+    q.add_argument("--id"); q.add_argument("--guard")
+    q = ls.add_parser("hit"); q.add_argument("id"); q.add_argument("--note")
+    for name in ("promote", "retire", "demote"):
+        ls.add_parser(name).add_argument("id")
+    q = ls.add_parser("edit"); q.add_argument("id"); q.add_argument("--rule"); q.add_argument("--why")
+    q.add_argument("--tags", nargs="*"); q.add_argument("--guard")
+    q = ls.add_parser("list"); q.add_argument("--tags", nargs="*"); q.add_argument("--json", action="store_true")
+    q = ls.add_parser("import"); q.add_argument("file")
+
+    p = sp.add_parser("guard", help="list guards or check a command")
+    gs = p.add_subparsers(dest="sub", required=True)
+    gs.add_parser("list")
+    gs.add_parser("check").add_argument("command")
+
+    p = sp.add_parser("signals", help="auto-captured session signals")
+    p.add_argument("--session"); p.add_argument("--since", type=int, default=30)
+
+    p = sp.add_parser("drift", help="agent-written files later changed by the user")
+    p.add_argument("--since", type=int, default=30); p.add_argument("--diff", action="store_true"); p.add_argument("--path")
+
+    p = sp.add_parser("exemplars", help="mine the user's own code as style references")
+    es = p.add_subparsers(dest="sub", required=True)
+    q = es.add_parser("mine"); q.add_argument("repo"); q.add_argument("--author", action="append")
+    q.add_argument("--per-lang", type=int, default=4); q.add_argument("--min-lines", type=int, default=30)
+    q.add_argument("--max-lines", type=int, default=300); q.add_argument("--allow-work", action="store_true")
+    es.add_parser("list")
+
+    p = sp.add_parser("eval", help="snapshot and re-run past tasks")
+    ev = p.add_subparsers(dest="sub", required=True)
+    q = ev.add_parser("add"); q.add_argument("commit"); q.add_argument("--repo"); q.add_argument("--task"); q.add_argument("--id")
+    q = ev.add_parser("run"); q.add_argument("ids", nargs="*"); q.add_argument("--agent", choices=["copilot", "claude"], default="copilot")
+    q.add_argument("--timeout", type=int, default=900)
+    ev.add_parser("list")
+
+    p = sp.add_parser("reflect", help="weekly consolidation report")
+    p.add_argument("--since", type=int, default=REFLECT_DAYS); p.add_argument("--json", action="store_true")
+    p.add_argument("--dry-run", "-n", action="store_true")
+
+    p = sp.add_parser("retro", help="save a session retro from stdin")
+    p.add_argument("--title", "-t", required=True); p.add_argument("--project", "-p"); p.add_argument("--agent", "-a")
+    p.add_argument("--session", "-s"); p.add_argument("--dry-run", "-n", action="store_true")
+
+    p = sp.add_parser("commit", help="commit pending memory changes")
+    p.add_argument("message", nargs="?", default="update memory")
+
+    a = ap.parse_args()
+    if a.cmd == "where":
+        print(mem_dir())
+    elif a.cmd == "init":
+        cmd_init(a)
+    elif a.cmd == "context":
+        cmd_context(a)
+    elif a.cmd == "hook":
+        try:
+            cmd_hook(a)
+        except Exception as e:  # a hook must never break the agent
+            print(f"ai-memory hook: {e}", file=sys.stderr)
+    elif a.cmd == "lesson":
+        cmd_lesson(a)
+    elif a.cmd == "guard":
+        cmd_guard(a)
+    elif a.cmd == "signals":
+        cmd_signals(a)
+    elif a.cmd == "drift":
+        cmd_drift(a)
+    elif a.cmd == "exemplars":
+        if a.sub == "mine":
+            cmd_exemplars_mine(a)
+        else:
+            d = require_repo()
+            for e in read_json(d / "exemplars" / "index.json", []):
+                print(f"{e['path']:70} {','.join(e['tags'])}")
+    elif a.cmd == "eval":
+        if a.sub == "add":
+            cmd_eval_add(a)
+        elif a.sub == "run":
+            cmd_eval_run(a)
+        else:
+            d = require_repo()
+            for t in sorted((evals_dir(d) / "tasks").glob("*/task.json")):
+                tj = read_json(t, {})
+                print(f"{tj.get('id'):50} {tj.get('repo')}  {tj.get('task', '')[:60]}")
+    elif a.cmd == "reflect":
+        cmd_reflect(a)
+    elif a.cmd == "retro":
+        cmd_retro(a)
+    elif a.cmd == "commit":
+        print(git_commit(require_repo(), a.message) or "nothing to commit")
+
+
+if __name__ == "__main__":
+    main()

@@ -71,7 +71,7 @@ This repo also contains configs for: tmux, zsh, wezterm, karabiner, yabai, skhd,
 
 ## AI Workflow (`ai/`)
 
-Stow package for a self-improvement loop used by plain Copilot CLI and Claude Code — see `ai/README.md`.
+Stow package for a self-improvement harness used by plain Copilot CLI and Claude Code — see `ai/README.md`. Hooks (`ai/.copilot/hooks/ai-memory.json`, and the same entries in `~/.claude/settings.json`) call `ai-memory hook <agent>` on every lifecycle event: they inject memory at session start, capture signals, and run guards that block known mistakes.
 
 - Global instructions: `ai/.copilot/instructions/self-improve.instructions.md` (Claude gets it as `ai/.claude/CLAUDE.md`, a relative symlink). Own skills: `ai/.agents/skills/` (Claude gets relative symlinks in `ai/.claude/skills/`).
 - Memory lives outside this repo in a private git repo (`ai-memory where`, default `~/personal/ai-memory`); helpers `ai-memory` and `ai-skills-install` are in `scripts/local/bin/`.

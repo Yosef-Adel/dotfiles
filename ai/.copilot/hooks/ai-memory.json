@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "SessionStart": [{ "type": "command", "bash": "ai-memory hook copilot", "timeoutSec": 15 }],
+    "UserPromptSubmit": [{ "type": "command", "bash": "ai-memory hook copilot", "timeoutSec": 5 }],
+    "PreToolUse": [{ "type": "command", "bash": "ai-memory hook copilot", "timeoutSec": 10 }],
+    "PostToolUse": [{ "type": "command", "bash": "ai-memory hook copilot", "timeoutSec": 5 }],
+    "PostToolUseFailure": [{ "type": "command", "bash": "ai-memory hook copilot", "timeoutSec": 5 }],
+    "Stop": [{ "type": "command", "bash": "ai-memory hook copilot", "timeoutSec": 5 }],
+    "SessionEnd": [{ "type": "command", "bash": "ai-memory hook copilot", "timeoutSec": 20 }]
+  }
+}

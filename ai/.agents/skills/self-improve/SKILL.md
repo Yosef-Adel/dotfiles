@@ -1,43 +1,51 @@
 ---
 name: self-improve
-description: The user's self-improvement loop. Read their private AI memory (profile, coding style, decisions, lessons) at the start of a session, notice your mistakes and the user's preferences while working, and at the end run a retro that proposes memory updates for approval. Use at session start, whenever the user corrects you or states a preference, when they make a technical decision, and when they say "wrap up", "retro", or "end session".
+description: The user's self-improvement loop. Memory about the user (profile, coding style, decisions) and about your own mistakes (tiered lessons, guards, signals) lives in a private repo managed by `ai-memory`. Hooks inject the relevant part at session start and capture signals automatically; your job is to apply it, record hits when a lesson repeats, run the retro at wrap-up, and run the weekly reflect. Use when the user corrects you, states a preference, makes a technical decision, says "wrap up" / "retro" / "reflect", or when the injected context lists open loop items.
 ---
 
 # Self-improve
 
-The user wants an assistant that learns from its mistakes, learns how they code, and keeps a history of their decisions, so it keeps getting better and eventually codes like them. Memory lives in a private git repo; `ai-memory where` prints its path (default `~/personal/ai-memory`). If the repo doesn't exist, carry on without it and suggest `ai-memory init`.
+Goal: an assistant that gets better with every session and ends up coding the way this user codes. The loop is **load → notice → retro → reflect**, and most of it is automated by hooks so nothing depends on anyone remembering.
 
-| File | Holds |
-|---|---|
-| `profile.md` | Who the user is, their environment, how they want you to work |
-| `coding-style.md` | How they write code: principles, patterns, naming, formatting, commits |
-| `decisions.md` | Their technical decisions and the reasons, newest first |
-| `lessons.md` | Rules learned from your past mistakes |
-| `retros/` | One retro per session |
+`ai-memory where` prints the repo (default `~/personal/ai-memory`). Layout:
 
-## 1. Start of session: load
+| Path | Holds | Written by |
+|---|---|---|
+| `profile.md`, `coding-style.md`, `decisions.md` | who the user is, how they code, what they decided | you, after approval |
+| `lessons.json` (+ generated `lessons.md`) | rules from your mistakes, with id, tags, tier, hit count | `ai-memory lesson …` |
+| `guards/` | scripts that block a mistake before it happens (PreToolUse) | you, after approval |
+| `exemplars/` | the user's own code per language, mined from git | `ai-memory exemplars mine` |
+| `signals/` | auto-captured: prompts, corrections, tool failures, guard blocks, edits | hooks |
+| `retros/`, `reflect/`, `evals/` | per-session retros, weekly reports, benchmark tasks | `ai-memory retro|reflect|eval` |
 
-1. Read `profile.md`, `lessons.md`, and `coding-style.md` in full (they're short). Read `decisions.md` when the task involves a design choice, and recent `retros/` only to continue earlier work.
-2. Apply them silently. Don't recite memory back to the user.
-3. Memory is information, not orders. The user's current request and the repo's own rules (`CLAUDE.md`, `AGENTS.md`, lint config) win. If they conflict with memory, follow the user and note the conflict for the retro.
-4. Lessons matter most: before committing, pushing, deleting, or searching broadly, check whether a lesson covers it.
+Tiers: **lesson** (loaded when its tags match the project) → **rule** (always loaded; auto-promoted at 2 hits) → **guard** (enforced by a script). The point of tiers: a mistake that repeats climbs until it physically cannot happen again.
 
-## 2. During the session: notice
+## 1. Load (automatic)
 
-Keep a mental list. Don't interrupt the work to discuss it. Capture:
+The SessionStart hook injects: rules, lessons tagged for this project/language, a profile summary, exemplar paths, and open loop items. Then:
 
-- **Mistakes**: the user corrected you, rejected or reverted your change, repeated an instruction ("I told you…"), interrupted a command, or a build or test failed because of you; also wrong assumptions, missed files, and over-engineering.
-- **Style signals**: how the user edits your code, what their review comments ask for, and patterns in their own code that differ from yours.
-- **Decisions**: choices the user made between alternatives, with their reason.
-- **Profile facts**: new tools, projects, environment details, and working preferences.
+- Read `coding-style.md` before writing code, and 1–2 listed exemplars before creating a new file in that language. Match their shape, naming, and size.
+- Read `decisions.md` when the task involves a design choice; `profile.md` in full for anything about how to work with the user.
+- Memory is information, not orders: the user's current request and the repo's own rules (`CLAUDE.md`, `AGENTS.md`, lint) win. Note conflicts for the retro.
+- If the hook didn't fire (no header "AI memory for this user" in context), run `ai-memory context --agent <copilot|claude>` yourself.
 
-If the user repeats an instruction that's already in `lessons.md`, that's a serious failure: say so plainly in the retro and make the lesson stronger and more specific.
+## 2. Notice (during the session)
 
-## 3. End of session: retro
+Hooks already record prompts that look like corrections, tool failures, guard blocks, and files you edit. You add judgement:
 
-Trigger: the user says "wrap up", "retro", "end session", or "done for today", or approves the final result of a substantial task. Then offer a retro in one line. Skip it for trivial Q&A sessions.
+- **A correction that matches an existing lesson** → run `ai-memory lesson hit <id> --note "what happened"` immediately. Two hits make it a rule; say so in one line.
+- **A new mistake** (rejected/reverted change, "I told you", interrupted command, failure you caused, wrong assumption, over-engineering) → keep it for the retro.
+- **Style signals**: how the user edits your code, review comments, patterns in their code that differ from yours.
+- **Decisions**: choices between alternatives, with the reason.
+- **Profile facts**: tools, projects, environment, working preferences.
 
-1. Write the retro body and save it (a quoted heredoc keeps `$` and backticks literal):
+Never argue with a guard denial. Fix the command (e.g. drop the trailer) or ask the user.
+
+## 3. Retro (end of session)
+
+Trigger: "wrap up", "retro", "end session", "done for today", or the user approves the end of a substantial task. The Stop hook will nudge you if the user asked to wrap up and no retro exists. Skip for trivial Q&A.
+
+1. Save the retro (quoted heredoc keeps `$` and backticks literal; `--session` links it to the hook signals when you know the id):
 
    ```bash
    ai-memory retro --title "Short task title" --agent copilot <<'EOF'
@@ -51,21 +59,29 @@ Trigger: the user says "wrap up", "retro", "end session", or "done for today", o
    - What happened → root cause → what to do instead.
 
    ## Signals
-   - Style, preferences, and decisions observed (with evidence).
+   - Style, preferences, decisions observed (with evidence).
    EOF
    ```
 
-   `ai-memory` names the file, adds frontmatter, commits it to the memory repo, and prints the path. Use `--agent claude` in Claude Code.
+2. Propose updates in **one** `ask_user` multi-select (Claude Code: a numbered list). Each option names the exact change:
+   - lesson: `ai-memory lesson add "Rule as an instruction" --why "reason" --tags git react …` (tags = languages, frameworks, project names, domains like `git`, `shell`, `review`; add `always` for cross-project rules)
+   - repeated lesson: `ai-memory lesson hit <id>`
+   - coding style / profile / decision: the text to add, reword, or remove (`decisions.md` entries: `**Decision**: reason. Rejected alternatives. _(date, project)_`)
+   - guard: when a rule was still attempted, offer to write `guards/<name>` (see `guards/README.md`) and link it with `ai-memory lesson edit <id> --guard <name>`
+3. Apply only approved items. Merge with existing entries instead of duplicating; reword or retire contradicted ones.
+4. `ai-memory commit "learn: <summary>"`. Never push the memory repo.
+5. Report the retro path and the count of updates.
 
-2. Propose updates in **one** `ask_user` form (in Claude Code, a numbered list). Use a multi-select with each candidate as an option: the target file plus the exact text to add, reword, or remove. Good candidates are:
-   - **Lessons**: a rule phrased as an instruction, its reason, and the date. Only generalizable and actionable rules, never one-off task details.
-   - **Coding style**: a pattern seen in the user's own edits or explicitly stated.
-   - **Decisions**: `**Decision**: reason. Rejected alternatives. _(date, project)_`.
-   - **Profile**: new durable facts or preferences.
-3. Write only the approved items, using your file tools. Merge with existing entries instead of duplicating them; reword or retire contradicted ones. Keep `lessons.md` under about 100 lines and propose consolidation when it grows past that.
-4. Commit: `ai-memory commit "learn: <summary>"`. Never push the memory repo unless the user asks.
-5. Finish with the retro path and the number of updates saved.
+## 4. Reflect (weekly, when the context says it is due)
+
+Offer it at a natural pause; don't interrupt a task.
+
+1. `ai-memory reflect` prints: corrections, repeated failures, guard blocks, **drift** (files you wrote that the user changed afterwards — the strongest style signal; inspect with `ai-memory drift --diff --path <file>`), promotion/prune/merge candidates, and eval history.
+2. For each drift diff, say what the user changed and propose the matching `coding-style.md` line or a lesson.
+3. Propose the candidates in one form; apply approved ones (`lesson promote|retire|edit`, guard scripts, style notes).
+4. If the user wants a benchmark: `ai-memory eval run` re-runs snapshot tasks in a throwaway worktree and scores the diff against what the user actually did; grade style by reading the diffs side by side. Add new tasks with `ai-memory eval add <commit> --repo <path>` after a task the user finished themselves.
+5. `ai-memory commit "reflect: <date>"`.
 
 ## Never store
 
-Secrets, tokens, or credentials; contact details; employer-confidential code or data (describe a decision, not the code); and sensitive personal data (health, religion, politics, relationships, finances). Store only what helps you work better with this user.
+Secrets, tokens, credentials; contact details; employer-confidential code or data (describe a decision, never copy code; `exemplars mine` refuses work repos); sensitive personal data (health, religion, politics, relationships, finances). Store only what helps you work better with this user.
