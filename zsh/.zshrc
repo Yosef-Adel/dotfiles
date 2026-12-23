@@ -197,6 +197,26 @@ alias tf="tmuxifier load-window frontend"
 alias ta='tmux a'
 alias td='tmux detach'
 
+# Copilot CLI: approvals are saved per directory, so pre-approve routine commands globally.
+# Deny rules win over allow rules; ai-memory guards still run on every call.
+copilot() {
+  local allow=(
+    write
+    'shell(git:*)' 'shell(gh pr view)' 'shell(gh pr diff)' 'shell(gh pr list)' 'shell(gh issue view)'
+    'shell(gh run view)' 'shell(gh run list)' 'shell(glab mr view)' 'shell(glab mr diff)' 'shell(glab mr list)'
+    'shell(npm:*)' 'shell(pnpm:*)' 'shell(npx:*)' 'shell(node)' 'shell(volta:*)'
+    'shell(go:*)' 'shell(cargo:*)' 'shell(make)' 'shell(python3)'
+    'shell(sed)' 'shell(awk)' 'shell(jq)' 'shell(find)' 'shell(xargs)' 'shell(mkdir)' 'shell(rmdir)'
+    'shell(cp)' 'shell(mv)' 'shell(timeout)' 'shell(sleep)' 'shell(env)' 'shell(curl)'
+    'shell(ai-memory:*)' 'shell(tuicr:*)' 'shell(tmux:*)' 'shell(hc run)' 'shell(hc get)'
+  )
+  local deny=(
+    'shell(git push)' 'shell(git reset)' 'shell(git rebase)' 'shell(git clean)'
+    'shell(git filter-branch)' 'shell(git filter-repo)'
+  )
+  command copilot ${allow/#/--allow-tool=} ${deny/#/--deny-tool=} "$@"
+}
+
 
 
 # ==================== Functions ====================
@@ -300,10 +320,6 @@ function git_prompt_string() {
 # Source environment files if they exist
 [[ -f "$HOME/.local/bin/env" ]] && . "$HOME/.local/bin/env"
 [[ -f "$HOME/.deno/env" ]] && . "$HOME/.deno/env"
-# Initialize zsh completions (added by deno install script)
-autoload -Uz compinit
-compinit
-
 #THIS MUST BE AT THE END OF THE FILE FOR SDKMAN TO WORK!!!
 export SDKMAN_DIR="$HOME/.sdkman"
 [[ -s "$HOME/.sdkman/bin/sdkman-init.sh" ]] && source "$HOME/.sdkman/bin/sdkman-init.sh"
