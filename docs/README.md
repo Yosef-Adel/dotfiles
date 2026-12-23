@@ -38,13 +38,13 @@ docs useEffect        # search from the shell
 
 ```bash
 # Open specific doc
-vim ~/dotfiles/docs/typescript.md
+vim ~/personal/dotfiles/docs/typescript.md
 
 # Search all docs
-grep -r "useState" ~/dotfiles/docs/
+grep -r "useState" ~/personal/dotfiles/docs/
 
 # Use telescope in nvim
-:Telescope find_files cwd=~/dotfiles/docs
+:Telescope find_files cwd=~/personal/dotfiles/docs
 ```
 
 ## Available Docs (24+)
@@ -109,7 +109,7 @@ grep -r "useState" ~/dotfiles/docs/
 
 ```bash
 # 1. Create new markdown file
-vim ~/dotfiles/docs/newtool.md
+vim ~/personal/dotfiles/docs/newtool.md
 
 # 2. Follow the format:
 #    - Table of Contents at top
@@ -131,13 +131,13 @@ ma               " Set mark 'a' at current position
 'a               " Return to mark 'a'
 
 " Open multiple docs side-by-side
-:vs ~/dotfiles/docs/javascript.md
+:vs ~/personal/dotfiles/docs/javascript.md
 
 " Search across all docs from terminal
-grep -r "async" ~/dotfiles/docs/
+grep -r "async" ~/personal/dotfiles/docs/
 
 " Show only file names that contain search term
-grep -l "Promise" ~/dotfiles/docs/*.md
+grep -l "Promise" ~/personal/dotfiles/docs/*.md
 ```
 
 ## Integration with Workflow

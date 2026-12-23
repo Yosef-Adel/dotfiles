@@ -4,11 +4,11 @@
 set -euo pipefail
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-  echo "Usage: ai-skills-install [LIST]  (default: \${DOTFILES:-~/dotfiles}/ai/skills.txt)"
+  echo "Usage: ai-skills-install [LIST]  (default: \${DOTFILES:-~/personal/dotfiles}/ai/skills.txt)"
   exit 0
 fi
 
-list=${1:-${DOTFILES:-$HOME/dotfiles}/ai/skills.txt}
+list=${1:-${DOTFILES:-$HOME/personal/dotfiles}/ai/skills.txt}
 [[ -f $list ]] || { echo "ai-skills-install: list not found: $list" >&2; exit 1; }
 
 failed=0
