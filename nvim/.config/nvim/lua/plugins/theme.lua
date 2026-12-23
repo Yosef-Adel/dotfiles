@@ -1,27 +1,55 @@
 return {
-	"folke/tokyonight.nvim",
+	"catppuccin/nvim",
+	name = "catppuccin",
 	lazy = false,
 	priority = 1000,
-	opts = {},
 	config = function()
-		require("tokyonight").setup({
-			style = "moon",
-			light_style = "moon",
-			transparent = true,
-			terminal_colors = true,
+		require("catppuccin").setup({
+			flavour = "mocha",
+			transparent_background = true,
+			term_colors = true,
 			styles = {
-				comments = { italic = true },
-				keywords = { italic = true },
-				functions = {},
-				variables = {},
-				sidebars = "transparent",
-				floats = "transparent",
+				comments = { "italic" },
+				keywords = { "italic" },
 			},
-			sidebars = { "qf", "help" },
-			day_brightness = 0.3,
-			hide_inactive_statusline = false,
-			dim_inactive = false,
+			integrations = {
+				alpha = true,
+				blink_cmp = true,
+				gitsigns = true,
+				harpoon = true,
+				indent_blankline = { enabled = true },
+				lsp_trouble = true,
+				mason = true,
+				native_lsp = { enabled = true },
+				noice = true,
+				notify = true,
+				nvimtree = true,
+				telescope = { enabled = true },
+				treesitter = true,
+				ufo = true,
+				which_key = true,
+			},
+			custom_highlights = function(colors)
+				return {
+					-- Quickfix list window
+					QuickFixLine = { bg = colors.surface0, fg = colors.mauve, style = { "bold" } },
+					qfFileName = { fg = colors.blue },
+					qfLineNr = { fg = colors.peach },
+					qfSeparator = { fg = colors.overlay0 },
+					-- nvim-bqf preview and fuzzy filter
+					BqfPreviewFloat = { bg = colors.mantle },
+					BqfPreviewBorder = { fg = colors.lavender, bg = colors.mantle },
+					BqfPreviewTitle = { fg = colors.mauve, bg = colors.mantle, style = { "bold" } },
+					BqfPreviewThumb = { bg = colors.surface2 },
+					BqfPreviewSbar = { bg = colors.surface0 },
+					BqfPreviewCursor = { bg = colors.surface1 },
+					BqfPreviewCursorLine = { bg = colors.surface0 },
+					BqfPreviewRange = { bg = colors.surface1 },
+					BqfPreviewBufLabel = { fg = colors.overlay1, bg = colors.mantle },
+					BqfSign = { fg = colors.pink },
+				}
+			end,
 		})
-		vim.cmd([[colorscheme tokyonight]])
+		vim.cmd.colorscheme("catppuccin")
 	end,
 }

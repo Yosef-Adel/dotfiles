@@ -115,7 +115,7 @@ end
 
 -- ===== Color Scheme =====
 local function get_color_scheme()
-  return is_dark() and "tokyonight"
+  return is_dark() and "Catppuccin Mocha" or "Catppuccin Latte"
 end
 
 -- ===== Font =====
