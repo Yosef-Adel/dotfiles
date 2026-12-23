@@ -120,7 +120,15 @@ export PATH="$HOME/Library/Python/3.9/bin:$PATH"
 # add path for mpj $HOME/-_-/mpj
 export PATH="$HOME/-_-/mpj:$PATH"
 
-bindkey -s '\ef' 'tmux-sessionizer\n'
+# Inside herdr, Alt+f (Cmd+f in WezTerm) jumps workspaces instead of starting tmux
+if [[ -n "$HERDR_ENV" ]]; then
+  bindkey -s '\ef' 'herdr-sesh\n'
+elif [[ -n "$HC_TERMINAL_ID" ]]; then
+  # Herdr desktop app (its terminals run in herdr-core)
+  bindkey -s '\ef' 'herdr-app-sesh\n'
+else
+  bindkey -s '\ef' 'tmux-sessionizer\n'
+fi
 
 # n node version control
 export PATH="/usr/local/bin:$PATH"

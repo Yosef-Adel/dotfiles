@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# sesh, but for the Herdr desktop app: pick a sesh config entry or zoxide dir,
+# then show the Herdr space with that name or create it (running the sesh
+# startup_command). Opened in a popup by Cmd+k / Cmd+f (herdr-app mods/popup-sesh),
+# and by Alt+f in zsh inside Herdr. The TUI version is herdr-sesh.
+set -euo pipefail
+
+entries=$(sesh list -c -z -d -j | jq -r '.[] | [.Name, .Path, .StartupCommand] | @tsv')
+
+choice=$(printf '%s\n' "$entries" | fzf \
+	--no-sort --delimiter '\t' --with-nth 1 \
+	--border-label ' sesh ' --prompt '⚡  ' \
+	--bind 'tab:down,btab:up') || exit 0
+
+IFS=$'\t' read -r name path startup <<<"$choice"
+path="${path/#\~/$HOME}"
+path="${path%/}"
+# zoxide entries are named by their path; label the space with the folder name
+[[ "$name" == "$path" || "$name" == ~* || "$name" == /* ]] && name=$(basename "$path")
+
+existing=$(herdr-app ls | jq -r --arg n "$name" '.spaces[] | select(.name == $n) | .id' | head -n1)
+
+if [[ -n "$existing" ]]; then
+	herdr-app do space.select --id "$existing" >/dev/null
+	exit 0
+fi
+
+terminal=$(herdr-app do space.new --name "$name" --folder "$path" | jq -r '.terminal // empty')
+
+if [[ -n "$terminal" && -n "${startup// /}" ]]; then
+	hc send "$terminal" "$startup" >/dev/null
+fi
