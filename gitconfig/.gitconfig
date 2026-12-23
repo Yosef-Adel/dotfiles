@@ -6,6 +6,10 @@
 [includeIf "gitdir:~/dev/"]
     path = ~/.gitconfig-work
 
+# Use work account for work repos in ~/devops
+[includeIf "gitdir:~/devops/"]
+    path = ~/.gitconfig-work
+
 
 # Personal repos in ~/personal will use default (personal) config
 

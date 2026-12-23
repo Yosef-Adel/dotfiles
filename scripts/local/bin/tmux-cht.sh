@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Simple documentation system - like Vim's :help
-# All docs stored locally in ~/dotfiles/docs/
+# All docs stored locally in ~/personal/dotfiles/docs/
 
 # Check if required tools are installed
 for cmd in fzf; do

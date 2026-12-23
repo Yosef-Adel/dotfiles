@@ -1,16 +1,15 @@
 #!/bin/bash
 
-session=$(find ~/.config/ ~/dotfiles/ ~/learn ~/dev ~/personal ~/Documents ~/ -mindepth 1 -maxdepth 1 -type d | fzf --height 100% --layout=reverse --border)
+session=$(find ~/.config/ ~/personal/dotfiles/ ~/dev ~/devops ~/personal ~/Documents ~/ -mindepth 1 -maxdepth 1 -type d | fzf --height 100% --layout=reverse --border)
 
 session_name=$(basename "$session" | tr . _)
 
-if tmux ls &> /dev/null; then
-    if ! tmux has-session -t "$session_name" 2> /dev/null; then 
-        tmux new-session -s "$session_name" -c "$session" -d
-    fi
-    tmux switch-client -t "$session_name"
+if tmux ls &>/dev/null; then
+  if ! tmux has-session -t "$session_name" 2>/dev/null; then
+    tmux new-session -s "$session_name" -c "$session" -d
+  fi
+  tmux switch-client -t "$session_name"
 else
-    cd "$session"
-    tmux new-session -As $(basename "$PWD" | tr . -)
+  cd "$session"
+  tmux new-session -As $(basename "$PWD" | tr . -)
 fi
-
