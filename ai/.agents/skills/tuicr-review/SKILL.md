@@ -10,7 +10,18 @@ The user reviews your uncommitted changes in `tuicr` and leaves comments; you ad
 ## 1. Hand off
 
 1. Summarise the change in 2–4 lines and say what deserves the closest look.
-2. If `$TMUX` is set, open tuicr in a new window (tab): `tmux new-window -c "$PWD" 'tuicr -w'`. Otherwise ask the user to run `tuicr -w` in another terminal. For work that's already committed, use `tuicr -r <revset>` instead.
+2. Open tuicr in a new tab beside you (for work that's already committed, use `tuicr -r <revset>` instead of `tuicr -w`):
+   - In Herdr (`$HC_TERMINAL_ID` is set), start it as a terminal labelled with your space and a new tab id; Herdr shows it as a new tab in your space. `--no-parent` keeps `hc` from typing notes about it into your prompt.
+
+     ```bash
+     hc run --bg --rm --no-parent --cwd "$PWD" \
+       --label herdr.space="$(hc get "$HC_TERMINAL_ID" --json | jq -r '.labels["herdr.space"]')" \
+       --label herdr.tab="tb$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" \
+       -- tuicr -w
+     ```
+
+   - In tmux (`$TMUX` is set): `tmux new-window -c "$PWD" 'tuicr -w'`.
+   - Otherwise ask the user to run `tuicr -w` in another terminal.
 3. Ask them to quit tuicr (`q`) when they've finished, then reply "done" — or "approved". Wait for that reply; don't poll or sleep. (While tuicr is open it can overwrite replies you add to the session.)
 
 ## 2. Read the comments
@@ -42,7 +53,7 @@ tuicr review add --repo . --session '<slug>' --username 'Copilot' \
 - Running in Claude Code: use `--username 'Claude'`.
 - Keep each reply to one or two lines: what you changed (with file:line), or why you didn't.
 
-Then post a short summary in chat, one line per comment. Add your replies while tuicr is closed, then reopen it for the user's next pass: if `$TMUX` is set, run `tmux new-window -c "$PWD" 'tuicr -w'` again; otherwise ask the user to reopen `tuicr -w`. Hand back as in step 1 (summarise, ask them to quit with `q` and reply "done" or "approved"), and wait.
+Then post a short summary in chat, one line per comment. Add your replies while tuicr is closed, then reopen it for the user's next pass the same way as in step 1 (Herdr, tmux, or ask the user). Hand back as in step 1 (summarise, ask them to quit with `q` and reply "done" or "approved"), and wait.
 
 ## 5. Finish
 
