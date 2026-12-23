@@ -1,0 +1,121 @@
+# herdr — agent-aware multiplexer (https://herdr.dev)
+# Tuned to feel like ../../../tmux/.tmux.conf: same ctrl+b prefix, same letters,
+# so WezTerm's Cmd+<key> shortcuts (which send ctrl+b <key>) work unchanged.
+#
+# Reload after editing: herdr server reload-config  (or prefix+R)
+# See every active binding: prefix+?
+
+onboarding = false
+
+[theme]
+# Same palette as WezTerm (Catppuccin Mocha)
+name = "catppuccin"
+
+[theme.custom]
+# Panes sit on the terminal background, like tmux's bg=default
+panel_bg = "reset"
+# Mauve, matching tmux's magenta active-pane border and current-window label
+accent = "#cba6f7"
+
+[terminal]
+# New panes/tabs/workspaces open in the current pane's directory (tmux -c '#{pane_current_path}')
+new_cwd = "follow"
+
+[keys]
+prefix = "ctrl+b"
+
+# --- Tabs (tmux windows) ---
+new_tab = "prefix+c"                          # Cmd+t
+rename_tab = "prefix+comma"                  # Cmd+,  (tmux: rename-window)
+switch_tab = "prefix+1..9"                    # Cmd+1..9
+next_tab = "prefix+n"
+previous_tab = "prefix+p"
+
+# --- Panes ---
+# tmux: % splits side by side, " splits top/bottom. Herdr's own v / minus still work.
+split_vertical = ["prefix+v", "prefix+%"]       # Cmd+n
+split_horizontal = ["prefix+minus", "prefix+\""] # Cmd+N
+close_pane = "prefix+x"                       # Cmd+w
+zoom = "prefix+z"                             # Cmd+z
+focus_pane_left = "prefix+h"
+focus_pane_down = "prefix+j"
+focus_pane_up = "prefix+k"
+focus_pane_right = "prefix+l"
+edit_scrollback = "prefix+e"                  # like tmux e: scrollback into $EDITOR (nvim)
+
+# --- Workspaces (tmux sessions) ---
+# prefix+g is lazygit in tmux, so the goto picker moves to f (find)
+goto = "prefix+f"
+workspace_picker = "prefix+w"
+previous_workspace = "prefix+shift+l"         # Cmd+l (closest to tmux's last-session)
+next_workspace = "prefix+shift+j"
+settings = "prefix+shift+s"                   # prefix+s stays tldr like in tmux
+
+# --- Custom commands (tmux bind-key equivalents) ---
+
+# Cmd+g: lazygit (tmux: new-window -n 🌳 lazygit)
+[[keys.command]]
+key = "prefix+g"
+type = "popup"
+command = "lazygit"
+description = "lazygit"
+width = "90%"
+height = "90%"
+
+# Cmd+j / Cmd+k: sesh picker -> herdr workspace (tmux: sesh connect)
+[[keys.command]]
+key = "prefix+shift+t"
+type = "popup"
+command = "herdr-sesh"
+description = "sesh: open or jump to workspace"
+width = "55%"
+height = "60%"
+
+[[keys.command]]
+key = "prefix+shift+k"
+type = "popup"
+command = "herdr-sesh"
+description = "sesh: open or jump to workspace"
+width = "55%"
+height = "60%"
+
+# Cmd+i: local docs cheat sheet (tmux-cht.sh)
+[[keys.command]]
+key = "prefix+i"
+type = "popup"
+command = "tmux-cht.sh"
+description = "docs cheat sheet"
+width = "90%"
+height = "90%"
+
+# prefix+s: tldr browser (tldrf.sh)
+[[keys.command]]
+key = "prefix+s"
+type = "popup"
+command = "tldr --list | fzf --preview 'tldr {1} | bat --color=always --paging=never' --preview-window=right,70% | xargs tldr | less -R"
+description = "tldr"
+width = "90%"
+height = "90%"
+
+# Scratch shell without touching the layout
+[[keys.command]]
+key = "prefix+t"
+type = "popup"
+command = "exec \"${SHELL:-sh}\""
+description = "scratch terminal"
+width = "80%"
+height = "80%"
+
+[ui]
+# tmux-style: internal splitters only, no outer frame or gaps
+pane_outer_borders = false
+pane_gaps = false
+# tmux `c` creates the window immediately
+prompt_new_tab_name = false
+# Tab row on top, like tmux's status-position top
+tab_bar_position = "top"
+hide_tab_bar_when_single_tab = false
+window_title = "{workspace}: {tab}"
+
+[ui.toast]
+delivery = "system"

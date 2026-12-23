@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# sesh, but for herdr: pick a sesh config entry or zoxide dir, then jump to the
+# herdr workspace with that name or create it (running the sesh startup_command).
+# Bound to prefix+T / prefix+K in herdr, and Alt+f in zsh inside herdr.
+set -euo pipefail
+
+entries=$(sesh list -c -z -d -j | jq -r '.[] | [.Name, .Path, .StartupCommand] | @tsv')
+
+choice=$(printf '%s\n' "$entries" | fzf \
+	--no-sort --delimiter '\t' --with-nth 1 \
+	--border-label ' sesh ' --prompt '⚡  ' \
+	--bind 'tab:down,btab:up') || exit 0
+
+IFS=$'\t' read -r name path startup <<<"$choice"
+# zoxide entries are named by their path; label the workspace with the folder name
+[[ "$name" == "$path" || "$name" == ~* || "$name" == /* ]] && name=$(basename "$path")
+
+existing=$(herdr workspace list | jq -r --arg n "$name" \
+	'.result.workspaces[] | select(.label == $n) | .workspace_id' | head -n1)
+
+if [[ -n "$existing" ]]; then
+	herdr workspace focus "$existing" >/dev/null
+	exit 0
+fi
+
+pane=$(herdr workspace create --cwd "${path/#\~/$HOME}" --label "$name" --focus |
+	jq -r '.result.root_pane.pane_id')
+
+if [[ -n "${startup// /}" ]]; then
+	herdr pane run "$pane" "$startup" >/dev/null
+fi
