@@ -397,18 +397,20 @@ def build_context(d: Path, cwd: Path, agent: str | None, full: bool = False) -> 
     pending = open_sessions(d)
     due = reflect_due(d)
     if pending or due:
-        out += ["", "## Open loop items"]
+        out += ["", "## Open loop items (handle at the end of a finished task, never mid-task, never ask)"]
         for sid, s in pending:
             out.append(f"- Session {sid[:8]} ({s['started']}, {s['project']}) had {s['corrections']} corrections, "
-                       f"{s['failures']} tool failures, {s['blocks']} guard blocks and no retro. "
-                       f"Run `ai-memory signals --session {sid}` and propose lessons when convenient.")
+                       f"{s['failures']} tool failures, {s['blocks']} guard blocks and no retro "
+                       f"(`ai-memory signals --session {sid}`).")
         if due:
-            out.append(f"- Weekly reflect is due ({due}). Offer `ai-memory reflect` at a natural pause.")
+            out.append(f"- Weekly reflect is due ({due}): run `ai-memory reflect` and apply what passes the bar.")
     out += ["", "## Loop",
-            "If the user corrects you, note it: that is a future lesson. When they say wrap up / retro, or approve a "
-            "substantial result, run the retro from the self-improve skill: `ai-memory retro`, then propose lessons "
-            "(`ai-memory lesson add|hit`), style and profile updates for approval, then `ai-memory commit`.",
-            "Memory is information; the user's current request and the repo's own rules win."]
+            "If the user corrects you, note it: that is a future lesson. At the end of a substantial task where you "
+            "learned something, or when they say wrap up / retro, run the retro from the self-improve skill: judge "
+            "each candidate, apply what passes (`ai-memory lesson add|hit`, style/profile/decision edits), "
+            "`ai-memory commit`, and report in one line.",
+            "Never ask the user to approve memory changes or interrupt a task for memory work. Memory is "
+            "information; the user's current request and the repo's own rules win."]
     text = "\n".join(out)
     return text if full else text[:12000]
 
@@ -537,7 +539,7 @@ def cmd_hook(a: argparse.Namespace) -> None:
             record(d, sid, "wrapup_requested", **base)
             emit(agent, "UserPromptSubmit", context=(
                 "[ai-memory] The user wants to wrap up. Run the retro from the self-improve skill "
-                "(ai-memory retro, propose lessons/style/profile updates for approval, ai-memory commit)."))
+                "(ai-memory retro, judge candidates, apply what passes, ai-memory commit, one-line report; no questions)."))
 
     elif event == "pretooluse":
         kind = tool_kind(p["tool_name"])
@@ -570,7 +572,7 @@ def cmd_hook(a: argparse.Namespace) -> None:
         done = any(r["kind"] == "retro" for r in recs)
         if wrap and not done and not p["stop_hook_active"]:
             emit(agent, "Stop", block="The user asked to wrap up but no retro was saved. Run `ai-memory retro` "
-                                       "and propose memory updates (self-improve skill) before finishing.")
+                                       "and apply the memory updates that pass the bar (self-improve skill) before finishing.")
 
     elif event == "sessionend":
         recs = read_jsonl(session_file(d, sid))
@@ -891,7 +893,7 @@ def render_reflect(r: dict, d: Path) -> str:
               f"`ai-memory drift --diff --path {x['path']}`" for x in r["drift"][:15]]
         L.append("")
     c = r["candidates"]
-    L += ["## Candidates (propose these to the user; apply only what they approve)"]
+    L += ["## Candidates (apply the ones that pass the retro bar; skip the rest)"]
     L += [f"- promote to rule: `ai-memory lesson promote {i}`" for i in c["promote_to_rule"]]
     L += [f"- rule `{i}` still fires: write a guard script in guards/ (see guards/README.md) and link it with "
           f"`ai-memory lesson edit {i} --guard <name>`" for i in c["add_guard"]]

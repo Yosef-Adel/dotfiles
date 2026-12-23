@@ -11,9 +11,9 @@ Goal: an assistant that gets better with every session and ends up coding the wa
 
 | Path | Holds | Written by |
 |---|---|---|
-| `profile.md`, `coding-style.md`, `decisions.md` | who the user is, how they code, what they decided | you, after approval |
+| `profile.md`, `coding-style.md`, `decisions.md` | who the user is, how they code, what they decided | you (judged against the retro bar) |
 | `lessons.json` (+ generated `lessons.md`) | rules from your mistakes, with id, tags, tier, hit count | `ai-memory lesson …` |
-| `guards/` | scripts that block a mistake before it happens (PreToolUse) | you, after approval |
+| `guards/` | scripts that block a mistake before it happens (PreToolUse) | you (judged against the retro bar) |
 | `exemplars/` | the user's own code per language, mined from git | `ai-memory exemplars mine` |
 | `signals/` | auto-captured: prompts, corrections, tool failures, guard blocks, edits | hooks |
 | `retros/`, `reflect/`, `evals/` | per-session retros, weekly reports, benchmark tasks | `ai-memory retro|reflect|eval` |
@@ -41,9 +41,9 @@ Hooks already record prompts that look like corrections, tool failures, guard bl
 
 Never argue with a guard denial. Fix the command (e.g. drop the trailer) or ask the user.
 
-## 3. Retro (end of session)
+## 3. Retro (end of a substantial task or session)
 
-Trigger: "wrap up", "retro", "end session", "done for today", or the user approves the end of a substantial task. The Stop hook will nudge you if the user asked to wrap up and no retro exists. Skip for trivial Q&A.
+You curate memory yourself; **do not ask the user to approve items**. Run a retro when they say "wrap up", "retro", "end session", or "done for today", and on your own at the end of a substantial task in which something worth learning happened (a correction, a rejected or reverted change, a failure you caused, a new preference or decision). Skip trivial Q&A and smooth tasks with nothing new. Never stop mid-task for it. The Stop hook nudges you if the user asked to wrap up and no retro exists.
 
 1. Save the retro (quoted heredoc keeps `$` and backticks literal; `--session` links it to the hook signals when you know the id):
 
@@ -60,27 +60,36 @@ Trigger: "wrap up", "retro", "end session", "done for today", or the user approv
 
    ## Signals
    - Style, preferences, decisions observed (with evidence).
+
+   ## Applied
+   - Each memory change and why it passed the bar; candidates you rejected and why.
    EOF
    ```
 
-2. Propose updates in **one** `ask_user` multi-select (Claude Code: a numbered list). Each option names the exact change:
-   - lesson: `ai-memory lesson add "Rule as an instruction" --why "reason" --tags git react …` (tags = languages, frameworks, project names, domains like `git`, `shell`, `review`; add `always` for cross-project rules)
+2. Judge every candidate against this bar; apply what passes, drop the rest:
+   - **Evidence**: it came from the user (a correction, an edit to your code, an explicit preference or decision, a rejection), not from your own guess.
+   - **Durable**: it will still be true next month and applies beyond this one task.
+   - **Changes behaviour**: a future session would act differently because of it. Facts the agent can rediscover from the repo don't belong.
+   - **New**: not already covered. If an existing lesson covers it, record `ai-memory lesson hit <id>` instead; if an entry is now wrong, reword or retire it instead of adding a contradiction.
+   - **Small**: at most three new entries per retro; prefer one precise rule over several vague ones.
+   - **Safe**: nothing from "Never store".
+3. Apply what passes:
+   - lesson: `ai-memory lesson add "Rule as an instruction" --why "reason" --tags git react …` (tags = languages, frameworks, project names, domains like `git`, `shell`, `review`; add `always` only for cross-project rules)
    - repeated lesson: `ai-memory lesson hit <id>`
-   - coding style / profile / decision: the text to add, reword, or remove (`decisions.md` entries: `**Decision**: reason. Rejected alternatives. _(date, project)_`)
-   - guard: when a rule was still attempted, offer to write `guards/<name>` (see `guards/README.md`) and link it with `ai-memory lesson edit <id> --guard <name>`
-3. Apply only approved items. Merge with existing entries instead of duplicating; reword or retire contradicted ones.
+   - coding style / profile / decision: edit the file, merging with existing entries (`decisions.md` entries: `**Decision**: reason. Rejected alternatives. _(date, project)_`)
+   - guard: only when a **rule** was still attempted. Write `guards/<name>` (see `guards/README.md`), check it denies the bad command and allows near-misses with `ai-memory guard check "<cmd>"`, then `ai-memory lesson edit <id> --guard <name>`. A guard that blocks good commands costs more than it saves.
 4. `ai-memory commit "learn: <summary>"`. Never push the memory repo.
-5. Report the retro path and the count of updates.
+5. Tell the user in one line what you saved (e.g. `memory: +1 lesson (x), hit y, style note on z — revert with git -C ~/personal/ai-memory revert HEAD`). No questions.
 
 ## 4. Reflect (weekly, when the context says it is due)
 
-Offer it at a natural pause; don't interrupt a task.
+Run it yourself at the end of a finished task when it is due, or when the user asks. Never interrupt a task for it.
 
 1. `ai-memory reflect` prints: corrections, repeated failures, guard blocks, **drift** (files you wrote that the user changed afterwards — the strongest style signal; inspect with `ai-memory drift --diff --path <file>`), promotion/prune/merge candidates, and eval history.
-2. For each drift diff, say what the user changed and propose the matching `coding-style.md` line or a lesson.
-3. Propose the candidates in one form; apply approved ones (`lesson promote|retire|edit`, guard scripts, style notes).
-4. If the user wants a benchmark: `ai-memory eval run` re-runs snapshot tasks in a throwaway worktree and scores the diff against what the user actually did; grade style by reading the diffs side by side. Add new tasks with `ai-memory eval add <commit> --repo <path>` after a task the user finished themselves.
-5. `ai-memory commit "reflect: <date>"`.
+2. For each drift diff, work out what the user changed; if it is a consistent pattern (not a one-off), add the matching `coding-style.md` line or lesson.
+3. Apply the candidates that pass the retro bar (`lesson promote|retire|edit`, style notes; guards only as in the retro). Retire lessons that were never hit and no longer apply.
+4. Benchmarks only when the user asks: `ai-memory eval run` re-runs snapshot tasks in a throwaway worktree and scores the diff against what the user actually did; grade style by reading the diffs side by side. Add new tasks with `ai-memory eval add <commit> --repo <path>` after a task the user finished themselves.
+5. `ai-memory commit "reflect: <date>"`, then report what changed in one or two lines.
 
 ## Never store
 

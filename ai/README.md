@@ -1,6 +1,6 @@
 # AI workflow
 
-A self-improvement harness for plain GitHub Copilot CLI and Claude Code. The agent should not perform the same every session: it learns from its mistakes, learns how you code, and keeps a history of your decisions. A private memory repo holds what it knows; hooks feed that memory at the start of every session, capture signals while it works, and physically block mistakes it has already made twice. A retro at the end of a session and a weekly reflect turn signals into durable rules. You approve every change to memory.
+A self-improvement harness for plain GitHub Copilot CLI and Claude Code. The agent should not perform the same every session: it learns from its mistakes, learns how you code, and keeps a history of your decisions. A private memory repo holds what it knows; hooks feed that memory at the start of every session, capture signals while it works, and physically block mistakes it has already made twice. A retro at the end of a substantial task and a weekly reflect turn signals into durable rules. The agent judges what is worth keeping, applies it, commits it, and tells you in one line; `git revert` undoes anything you disagree with.
 
 ## The loop
 
@@ -8,7 +8,7 @@ A self-improvement harness for plain GitHub Copilot CLI and Claude Code. The age
           ┌──────────────── reflect (weekly) ────────────────┐
           │  promote · prune · merge · drift diffs · evals    │
           ▼                                                   │
- load ──► work ──► notice ──► retro ──► approve ──► commit ───┘
+ load ──► work ──► notice ──► retro ──► judge ──► commit ───┘
   ▲         │         │
   │         │         └─ hooks: corrections, tool failures, guard blocks, edited files
   │         └─ guards deny known mistakes before the tool runs
@@ -18,10 +18,17 @@ A self-improvement harness for plain GitHub Copilot CLI and Claude Code. The age
 1. **Load** – the `SessionStart` hook injects `ai-memory context`: always-on rules, lessons tagged for this project/language, a profile summary, paths to exemplars of *your* code in that language, and open loop items (sessions with corrections but no retro, reflect due).
 2. **Work** – the `PreToolUse` hook runs every script in `guards/`; a guard that exits 2 denies the tool call (e.g. a commit with `Co-authored-by`, `find /`, a push nobody asked for) and counts a hit on its lesson.
 3. **Notice** – `UserPromptSubmit` flags prompts that look like corrections and tells the agent to record `ai-memory lesson hit <id>` when it repeats a known lesson. `PostToolUse` / `PostToolUseFailure` log edits, git operations, and failures. `SessionEnd` snapshots every file the agent wrote, so `drift` can later show what you changed afterwards.
-4. **Retro** – say **wrap up**, **retro**, or **end session** (the `Stop` hook nudges the agent if it tries to finish without one). It writes `retros/<date>-<title>.md`, proposes lessons, style notes, decisions, and profile facts in one form, applies what you pick, and commits.
-5. **Reflect** – once a week the context says reflect is due. `ai-memory reflect` reports corrections, repeated failures, guard blocks, drift diffs, promotion/prune/merge candidates, and eval history. The agent proposes, you approve.
+4. **Retro** – runs at the end of a substantial task where something was learned, or when you say **wrap up**, **retro**, or **end session** (the `Stop` hook nudges the agent if it tries to finish without one). It writes `retros/<date>-<title>.md`, judges each candidate (evidence from you, durable, changes behaviour, new, at most three, safe), applies what passes, commits, and reports in one line.
+5. **Reflect** – once a week the context says reflect is due; the agent runs it at the end of a finished task (or when you ask). `ai-memory reflect` reports corrections, repeated failures, guard blocks, drift diffs, promotion/prune/merge candidates, and eval history. The agent applies what passes the bar and reports it.
 
 Tiers make the learning stick: a **lesson** is loaded only where its tags match; after two hits it becomes a **rule** that is always injected; a rule that still gets attempted gets a **guard** script so it cannot happen again.
+
+## Fewer interruptions
+
+- Memory work never asks you anything: the agent decides what to keep, never interrupts a task for it, and assumes rather than asks unless a choice is destructive or surprising.
+- Copilot saves tool approvals per directory, so `zsh/.zshrc` wraps `copilot` with a global `--allow-tool` list (git, npm/pnpm/npx, go, cargo, sed, jq, find, …) and `--deny-tool` for `git push|reset|rebase|clean|filter-*`. Deny rules win over allow rules. `rm`, `bash`, `ssh`, `sudo`, and `docker` still prompt.
+- `~/.claude/settings.json` carries the same lists as `permissions.allow` / `permissions.deny` (not stowed).
+- Guards match real commands only (quoted strings and heredoc bodies are ignored), via `guards/_shell.py` in the memory repo.
 
 ## Memory repo
 
@@ -68,7 +75,7 @@ Scripts: `scripts/local/bin/ai-memory` (Python 3, stdlib only) and `scripts/loca
 ## Setup
 
 ```sh
-cd ~/dotfiles && stow ai     # instructions, hooks, own skills
+cd ~/personal/dotfiles && stow ai     # instructions, hooks, own skills
 ai-memory init               # creates or upgrades the memory repo layout
 ai-memory exemplars mine ~/personal/<repo> --author "<git author name>"   # repeat per repo
 ai-skills-install            # third-party skills from skills.txt
